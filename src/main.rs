@@ -4,6 +4,8 @@ mod cloudflare;
 mod config;
 mod executor;
 mod github;
+mod infisical;
+mod secrets;
 mod server;
 mod state;
 mod telegram;

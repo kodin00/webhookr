@@ -886,6 +886,15 @@ fn cmd_remove(id: String, yes: bool) -> Result<()> {
     }
 
     config::save_config(&cfg)?;
+    // The stored deploy secrets go with the project. Best-effort: the config
+    // is already saved, so a failed cleanup is a warning, not a failed
+    // removal.
+    if let Err(error) = crate::secrets::update(|store| {
+        store.remove_project(&id);
+        Ok(())
+    }) {
+        eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
+    }
     println!("removed project: {} ({})", p.name, p.id);
     Ok(())
 }

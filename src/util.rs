@@ -10,6 +10,12 @@ use uuid::Uuid;
 #[cfg(test)]
 pub(crate) static STATE_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serializes tests that redirect `config::config_dir()` through the
+/// process-wide `WEBHOOKR_CONFIG_DIR` env var — same reasoning as
+/// [`STATE_DIR_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) static CONFIG_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Current UTC timestamp as an RFC3339 string (second precision).
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)

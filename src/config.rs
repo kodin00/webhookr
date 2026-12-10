@@ -322,6 +322,13 @@ pub struct ProjectConfig {
     /// [`Self::target`]. Empty: only [`Self::branch`] deploys.
     #[serde(default)]
     pub branches: Vec<BranchTarget>,
+    /// Where this project imports deploy secrets from. Default (an all-empty
+    /// source) means the project has no Infisical import; its secrets are
+    /// whatever was set by hand. Every branch target shares this source and
+    /// the secrets imported through it — [`BranchTarget`] carries no source
+    /// of its own.
+    #[serde(default)]
+    pub infisical: InfisicalSource,
 }
 
 /// An extra branch a project deploys from the same checkout, with its own
@@ -430,6 +437,7 @@ impl ProjectConfig {
             env_file: String::new(),
             compose_project: String::new(),
             branches: Vec::new(),
+            infisical: InfisicalSource::default(),
         }
     }
 
@@ -631,6 +639,22 @@ impl ProjectConfig {
         }
         if !self.compose_project.trim().is_empty() {
             validate_compose_project(&self.compose_project)?;
+        }
+        // The Infisical source, when switched on, has to name a real import
+        // target: a connection id alone imports nothing. The connection's own
+        // existence is checked by [`AppConfig::infisical_problem`] — advisory,
+        // like the status-report problem, so a project whose connection was
+        // removed still deploys with its last imported values.
+        if self.infisical.is_configured() {
+            if self.infisical.project_id.trim().is_empty() {
+                bail!("infisical project id is required when a source is configured");
+            }
+            if self.infisical.environment.trim().is_empty() {
+                bail!("infisical environment is required when a source is configured");
+            }
+            if !self.infisical.secret_path.starts_with('/') {
+                bail!("infisical secret path must start with '/'");
+            }
         }
         // Extra branch targets: unique, distinct from the primary branch, and
         // each one valid as an effective config in its own right.
@@ -979,6 +1003,114 @@ pub struct GithubKey {
     pub token: String,
 }
 
+fn default_infisical_site() -> String {
+    "https://app.infisical.com".to_string()
+}
+
+fn default_secret_path() -> String {
+    "/".to_string()
+}
+
+/// An Infisical machine identity (Universal Auth) stored at app level.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InfisicalConnection {
+    /// Stable slug referenced by [`InfisicalSource::connection_id`]:
+    /// lowercase a-z, 0-9 and '-', 1..=64 characters, unique across
+    /// connections.
+    pub id: String,
+    /// Human-friendly label. Optional.
+    #[serde(default)]
+    pub label: String,
+    /// Root of the Infisical instance. `https://app.infisical.com` for the
+    /// cloud; a self-hosted deployment names its own.
+    #[serde(default = "default_infisical_site")]
+    pub site_url: String,
+    /// Universal Auth client id (not a secret).
+    pub client_id: String,
+    /// Universal Auth client secret. A secret: stored in `config.json`
+    /// (owner-only) and never echoed back in any UI or CLI output.
+    #[serde(default)]
+    pub client_secret: String,
+    /// Optional organization slug, sent as `organizationSlug` on login when
+    /// non-empty (needed when the identity belongs to a sub-organization).
+    #[serde(default)]
+    pub organization_slug: String,
+}
+
+impl InfisicalConnection {
+    // Used by the CLI and the web UI, which land on top of this commit.
+    #[allow(dead_code)]
+    /// Sanity checks before a connection can be used.
+    pub fn validate(&self) -> Result<()> {
+        // The rule is checked on `id` exactly as stored: a space is not in the
+        // allowed charset, so surrounding whitespace fails here and never
+        // ships a quietly-different key into the store.
+        if self.id.is_empty()
+            || self.id.len() > 64
+            || !self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("connection id must be a slug of lowercase letters, digits and '-' (1-64 characters)");
+        }
+        if self.client_id.trim().is_empty() {
+            bail!("client id is required");
+        }
+        let site = self.site_url.trim();
+        if !site.starts_with("http://") && !site.starts_with("https://") {
+            bail!("site URL must start with http:// or https://");
+        }
+        Ok(())
+    }
+}
+
+/// Where a project imports its secrets from. Default = not configured.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InfisicalSource {
+    /// Id of the [`InfisicalConnection`] to authenticate with. Empty: no
+    /// Infisical source.
+    #[serde(default)]
+    pub connection_id: String,
+    /// Infisical project id.
+    #[serde(default)]
+    pub project_id: String,
+    /// Environment slug inside that project, e.g. `prod`.
+    #[serde(default)]
+    pub environment: String,
+    /// Folder path the secrets are read from. `/` is the project root.
+    #[serde(default = "default_secret_path")]
+    pub secret_path: String,
+    /// Read every nested folder under [`Self::secret_path`].
+    #[serde(default)]
+    pub recursive: bool,
+    /// Import at the start of every deploy (and rollback), not just on demand.
+    #[serde(default)]
+    pub sync_on_deploy: bool,
+}
+
+impl Default for InfisicalSource {
+    fn default() -> Self {
+        Self {
+            connection_id: String::new(),
+            project_id: String::new(),
+            environment: String::new(),
+            // Written by hand rather than derived: the derived default would
+            // set an empty path, which the API reads differently from "/".
+            secret_path: default_secret_path(),
+            recursive: false,
+            sync_on_deploy: false,
+        }
+    }
+}
+
+impl InfisicalSource {
+    /// Whether an import source is configured at all.
+    pub fn is_configured(&self) -> bool {
+        !self.connection_id.trim().is_empty()
+    }
+}
+
 /// Top-level application configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -999,6 +1131,10 @@ pub struct AppConfig {
     /// references one by id via [`ProjectConfig::github_key_id`].
     #[serde(default)]
     pub github_keys: Vec<GithubKey>,
+    /// Infisical machine identities shared across projects. Each project
+    /// references one by id via [`ProjectConfig::infisical`].
+    #[serde(default)]
+    pub infisical_connections: Vec<InfisicalConnection>,
 }
 
 impl Default for AppConfig {
@@ -1011,6 +1147,7 @@ impl Default for AppConfig {
             web: WebConfig::default(),
             telegram: TelegramConfig::default(),
             github_keys: Vec::new(),
+            infisical_connections: Vec::new(),
         }
     }
 }
@@ -1112,6 +1249,78 @@ impl AppConfig {
             Some(i) => Some(self.github_keys.remove(i)),
             None => None,
         }
+    }
+
+    /// The Infisical connection with this id, if one exists.
+    pub fn infisical_connection(&self, id: &str) -> Option<&InfisicalConnection> {
+        let id = id.trim();
+        self.infisical_connections.iter().find(|c| c.id == id)
+    }
+
+    /// Insert or replace an Infisical connection keyed by `id`.
+    // The connection-management methods below are the CLI/web API surface
+    // (spec sections 6-7), which lands on top of this commit.
+    #[allow(dead_code)]
+    pub fn upsert_infisical_connection(&mut self, connection: InfisicalConnection) {
+        match self
+            .infisical_connections
+            .iter_mut()
+            .find(|c| c.id == connection.id)
+        {
+            Some(existing) => *existing = connection,
+            None => self.infisical_connections.push(connection),
+        }
+    }
+
+    /// Remove an Infisical connection by id. Callers must refuse while
+    /// [`Self::projects_using_infisical`] is non-empty, so no project is left
+    /// pointing at a connection that no longer exists.
+    // CLI/web API surface (spec sections 6-7).
+    #[allow(dead_code)]
+    pub fn remove_infisical_connection(&mut self, id: &str) -> Option<InfisicalConnection> {
+        let id = id.trim();
+        match self.infisical_connections.iter().position(|c| c.id == id) {
+            Some(i) => Some(self.infisical_connections.remove(i)),
+            None => None,
+        }
+    }
+
+    /// Ids of the projects whose Infisical source names `id`.
+    // CLI/web API surface (spec sections 6-7).
+    #[allow(dead_code)]
+    pub fn projects_using_infisical(&self, id: &str) -> Vec<String> {
+        let id = id.trim();
+        self.projects
+            .iter()
+            .filter(|p| p.infisical.connection_id.trim() == id)
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    /// Why this project's Infisical source cannot import right now, if it
+    /// cannot: the source is configured but names a connection that does not
+    /// exist.
+    ///
+    /// Advisory only, like [`Self::status_report_problem`]: surfaced in the
+    /// UI and by the CLI, deliberately kept out of [`ProjectConfig::validate`]
+    /// so removing a connection can never block the deploys it fed — those
+    /// keep running on their last imported values.
+    // CLI/web API surface (spec sections 6-7).
+    #[allow(dead_code)]
+    pub fn infisical_problem(&self, project: &ProjectConfig) -> Option<String> {
+        if !project.infisical.is_configured() {
+            return None;
+        }
+        if self
+            .infisical_connection(&project.infisical.connection_id)
+            .is_some()
+        {
+            return None;
+        }
+        Some(format!(
+            "the Infisical connection '{}' does not exist — pick another connection or clear the source",
+            project.infisical.connection_id
+        ))
     }
 }
 
@@ -1237,7 +1446,10 @@ pub fn ensure_dirs() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{deploy_command_preview, AppConfig, BranchTarget, DatabaseConfig, ProjectConfig};
+    use super::{
+        deploy_command_preview, AppConfig, BranchTarget, DatabaseConfig, InfisicalSource,
+        ProjectConfig,
+    };
 
     #[test]
     fn old_config_deserializes_with_deployment_defaults() {
@@ -1476,6 +1688,139 @@ mod tests {
     }
 
     #[test]
+    fn configs_without_infisical_fields_still_load() {
+        // A config written before Infisical existed must load unchanged and
+        // import nothing.
+        let config: AppConfig = serde_json::from_str(
+            r#"{"listen_addr":"0.0.0.0:9000","projects":[{"id":"site","name":"Site",
+                "path":"/tmp","branch":"main","command":"true","secret":"s",
+                "verify_mode":"github"}]}"#,
+        )
+        .unwrap();
+        assert!(config.infisical_connections.is_empty());
+        let source = &config.projects[0].infisical;
+        assert!(!source.is_configured());
+        assert_eq!(source.secret_path, "/");
+        assert!(!source.sync_on_deploy);
+        assert_eq!(config.infisical_problem(&config.projects[0]), None);
+
+        // A partially-written source block loads with the path default too.
+        let partial: AppConfig = serde_json::from_str(
+            r#"{"listen_addr":"0.0.0.0:9000","projects":[],
+                "infisical_connections":[{"id":"ci","client_id":"cid"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.infisical_connections[0].site_url,
+            "https://app.infisical.com"
+        );
+        assert!(partial.infisical_connections[0].client_secret.is_empty());
+    }
+
+    #[test]
+    fn infisical_source_and_connection_validate() {
+        use super::{InfisicalConnection, InfisicalSource};
+
+        let ok = InfisicalConnection {
+            id: "prod-ci".into(),
+            label: String::new(),
+            site_url: "https://app.infisical.com".into(),
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+            organization_slug: String::new(),
+        };
+        ok.validate().unwrap();
+
+        let mut bad = ok.clone();
+        bad.id = "UPPER".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = ok.clone();
+        bad.id = "a".repeat(65);
+        assert!(bad.validate().is_err());
+
+        let mut bad = ok.clone();
+        bad.client_id = "  ".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = ok.clone();
+        bad.site_url = "app.infisical.com".into();
+        assert!(bad.validate().is_err());
+
+        // http:// is legal (a self-hosted deployment on the LAN).
+        let mut plain = ok.clone();
+        plain.site_url = "http://infisical.lan".into();
+        plain.validate().unwrap();
+
+        // Not configured: nothing to validate, and no problem is reported.
+        assert!(!InfisicalSource::default().is_configured());
+    }
+
+    #[test]
+    fn infisical_connections_upsert_remove_and_report_usage() {
+        use super::InfisicalConnection;
+
+        let connection = |id: &str| InfisicalConnection {
+            id: id.into(),
+            label: String::new(),
+            site_url: "https://app.infisical.com".into(),
+            client_id: "cid".into(),
+            client_secret: "secret".into(),
+            organization_slug: String::new(),
+        };
+
+        let mut app = AppConfig::default();
+        let project = ProjectConfig::new(
+            "site".into(),
+            "Site".into(),
+            "/tmp".into(),
+            "main".into(),
+            "true".into(),
+            "secret".into(),
+            "github".into(),
+        );
+        app.projects.push(project.clone());
+
+        app.upsert_infisical_connection(connection("ci"));
+        app.upsert_infisical_connection(connection("ci")); // upsert, not duplicate
+        assert_eq!(app.infisical_connections.len(), 1);
+        assert!(app.infisical_connection("ci").is_some());
+        assert!(app.infisical_connection(" missing ").is_none());
+
+        // A configured source with a missing connection is the one reported
+        // problem; without a source there is none.
+        assert_eq!(app.infisical_problem(&project), None);
+        let configured = {
+            let stored = app.get_mut("site").unwrap();
+            stored.infisical.connection_id = "ci".into();
+            stored.infisical.project_id = "ip".into();
+            stored.infisical.environment = "prod".into();
+            stored.clone()
+        };
+        assert_eq!(app.infisical_problem(&configured), None);
+        assert_eq!(app.projects_using_infisical("ci"), vec!["site".to_string()]);
+        let dangling = {
+            let stored = app.get_mut("site").unwrap();
+            stored.infisical.connection_id = "gone".into();
+            stored.clone()
+        };
+        assert!(app.infisical_problem(&dangling).is_some());
+        // Repointing the project moved it to the new connection id.
+        assert!(app.projects_using_infisical("ci").is_empty());
+        assert_eq!(
+            app.projects_using_infisical("gone"),
+            vec!["site".to_string()]
+        );
+
+        // Removal returns the connection; an unknown id answers none.
+        assert_eq!(
+            app.remove_infisical_connection("ci").map(|c| c.id),
+            Some("ci".to_string())
+        );
+        assert!(app.remove_infisical_connection("ci").is_none());
+    }
+
+    #[test]
     fn clone_target_may_not_exist_yet() {
         let project = ProjectConfig {
             id: "site".into(),
@@ -1500,6 +1845,7 @@ mod tests {
             env_file: String::new(),
             compose_project: String::new(),
             branches: Vec::new(),
+            infisical: InfisicalSource::default(),
         };
         project.validate().unwrap();
     }

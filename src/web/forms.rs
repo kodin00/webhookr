@@ -371,6 +371,12 @@ impl ProjectForm {
             env_file: self.env_file.trim().to_string(),
             compose_project: self.compose_project.trim().to_string(),
             branches: self.branch_targets(existing),
+            // The Infisical source has its own card on the project page (and
+            // `webhookr secrets source`); the project form carries the stored
+            // one forward like the other fields it does not edit.
+            infisical: existing
+                .map(|project| project.infisical.clone())
+                .unwrap_or_default(),
         };
 
         project.validate()?;

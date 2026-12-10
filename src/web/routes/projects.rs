@@ -1271,6 +1271,14 @@ pub async fn delete(Path(id): Path<String>) -> Result<Redirect, WebError> {
             .ok_or_else(|| anyhow::anyhow!("unknown project '{id}'"))?;
         Ok(())
     })?;
+    // The stored deploy secrets go with the project. The config is already
+    // saved, so a failed cleanup is logged, not failed loudly.
+    if let Err(error) = crate::secrets::update(|store| {
+        store.remove_project(&id);
+        Ok(())
+    }) {
+        eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
+    }
     Ok(Redirect::to("/projects"))
 }
 
