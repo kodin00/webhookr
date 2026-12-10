@@ -1003,7 +1003,7 @@ pub struct GithubKey {
     pub token: String,
 }
 
-fn default_infisical_site() -> String {
+pub(crate) fn default_infisical_site() -> String {
     "https://app.infisical.com".to_string()
 }
 

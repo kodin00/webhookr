@@ -7,6 +7,7 @@ use axum::{
 use maud::html;
 
 /// Wraps [`anyhow::Error`] so handlers can use `?` and still render HTML.
+#[derive(Debug)]
 pub struct WebError {
     status: StatusCode,
     error: anyhow::Error,

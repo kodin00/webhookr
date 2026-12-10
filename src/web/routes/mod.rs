@@ -83,6 +83,33 @@ pub fn pages() -> Router<AppState> {
             "/settings/github-keys/{id}/test",
             post(settings::github_keys_test),
         )
+        // Infisical connections: app-level credentials projects import deploy
+        // secrets through, managed beside the GitHub keys.
+        .route("/settings/infisical/add", post(settings::infisical_add))
+        .route(
+            "/settings/infisical/{id}/delete",
+            post(settings::infisical_delete),
+        )
+        .route(
+            "/settings/infisical/{id}/test",
+            post(settings::infisical_test),
+        )
+        // Deploy secrets (secrets.json), per project. `import` is a literal
+        // path segment and never a key, so it cannot collide with the
+        // `{key}/delete` route below it.
+        .route("/projects/{id}/secrets", post(projects::set_secret))
+        .route(
+            "/projects/{id}/secrets/{key}/delete",
+            post(projects::delete_secret),
+        )
+        .route(
+            "/projects/{id}/secrets/import",
+            post(projects::import_secrets),
+        )
+        .route(
+            "/projects/{id}/infisical",
+            post(projects::save_infisical_source),
+        )
 }
 
 /// htmx fragments: bare markup, no page chrome.
