@@ -73,6 +73,7 @@
             <li><a href="#cli">CLI reference</a></li>
             <li><a href="#presets">Deployment presets</a></li>
             <li><a href="#multi-branch">Multi-branch deploys</a></li>
+            <li><a href="#secrets">Deploy secrets</a></li>
             <li><a href="#rollback">Rollback &amp; database backups</a></li>
             <li><a href="#web-ui">Web admin UI</a></li>
             <li><a href="#tui">TUI key bindings</a></li>
@@ -190,13 +191,15 @@ webhookr</code></pre>
               <tr><td><code>webhookr run --id &lt;ID&gt; [--no-pull]</code></td><td>Pull the latest source, then run the deployment; <code>--no-pull</code> deploys the checkout as-is.</td></tr>
               <tr><td><code>webhookr rollback &lt;ID&gt; [--to &lt;RUN-OR-SHA&gt;] [--no-db] [--yes]</code></td><td>Roll a project back to a past successful run: the most recent, or the run id / commit sha <code>--to</code> names. <code>--no-db</code> skips the database restore; prompts unless <code>--yes</code>.</td></tr>
               <tr><td><code>webhookr backup &lt;ID&gt;</code></td><td>Dump the project's database right now, outside any deploy run. This is the same dump a pre-deploy backup takes.</td></tr>
+              <tr><td><code>webhookr secrets list|set|get|unset|import|source --id &lt;ID&gt; [...]</code></td><td>Manage the project's deploy secrets and their Infisical source. See <a href="#secrets">Deploy secrets</a>.</td></tr>
+              <tr><td><code>webhookr infisical list|add|remove|test</code></td><td>Manage Infisical connections (Machine Identities). See <a href="#secrets">Deploy secrets</a>.</td></tr>
               <tr><td><code>webhookr cloudflare [--hostname hooks.example.com] [--admin-hostname deploy.example.com]</code></td><td>Provision a Cloudflare Tunnel; at least one hostname required. Reads <code>CLOUDFLARE_API_TOKEN</code> or <code>--api-token</code>.</td></tr>
               <tr><td><code>webhookr version [--offline]</code></td><td>Show the running build and compare it with the published one.</td></tr>
               <tr><td><code>webhookr update [--check]</code></td><td>Replace this binary with the published build; <code>--check</code> only reports.</td></tr>
             </tbody>
           </table>
         </div>
-        <p>Branch management for multi-branch projects is covered under <a href="#multi-branch">Multi-branch deploys</a>.</p>
+        <p>Branch management for multi-branch projects is covered under <a href="#multi-branch">Multi-branch deploys</a>. Deploy secrets and Infisical connections are covered under <a href="#secrets">Deploy secrets</a>.</p>
       </section>
 
       <!-- ===== Presets ===== -->
@@ -241,6 +244,62 @@ webhookr run --id myapp --branch sandbox   # manual run of one branch</code></pr
           <li><strong>Bind mounts.</strong> A stack that bind-mounts the source sees whichever branch is checked out last.</li>
         </ul>
         <p>Extra branches are managed in the web UI (<strong>Extra branches</strong> on the project form), or with <code>webhookr branch list|add|remove|set</code>. The TUI shows them but doesn't edit them.</p>
+      </section>
+
+      <!-- ===== Secrets ===== -->
+      <section id="secrets">
+        <h2>Deploy secrets</h2>
+        <p>webhookr has two kinds of secret. The <strong>webhook secret</strong> shown by <code>webhookr key</code> authenticates incoming deliveries and is not used by deploys. <strong>Deploy secrets</strong> are named environment values injected into a project's deploys: database passwords, registry credentials, API keys — anything the deploy command itself needs. They belong to the project, and every branch of a multi-branch project shares the same set.</p>
+        <p>Secrets live in <code>secrets.json</code> next to <code>config.json</code>, outside the config file, and webhookr keeps that file owner-only (mode <code>0600</code>).</p>
+        <p>Key names must look like environment variables — letters, digits and underscores, not starting with a digit, at most 256 characters — and cannot start with <code>WEBHOOKR_</code>, which webhookr reserves for its own injected variables (<code>WEBHOOKR_BRANCH</code>, <code>WEBHOOKR_PROJECT_ID</code>, …).</p>
+
+        <h3>Injection</h3>
+        <p>At the start of every run, forward deploy and rollback alike, the project's secrets are set as environment variables on:</p>
+        <ul>
+          <li>the custom <code>sh -c</code> command — after the env file pairs, so a secret wins where the env file defines the same key;</li>
+          <li>every <code>docker compose</code> invocation of the compose presets, and the compose invocations that dump and restore the database (deploys, manual backups and rollbacks).</li>
+        </ul>
+        <p>Compose reads these variables when interpolating <code>${VAR}</code> references in the compose file. A container only sees a value when the compose file references it — through <code>${VAR}</code> interpolation or an <code>environment:</code> entry — so injecting a secret alone does not put it inside a container. Secrets are never injected into git commands.</p>
+        <p>The run log notes the injection without values: <code># secrets: 3 injected (DB_PASSWORD, REGISTRY_TOKEN, SMTP_KEY)</code>.</p>
+
+        <h3>Redaction</h3>
+        <p>When a project has deploy secrets, the output of the deploy and compose processes is filtered before it is written to the run log: every occurrence of a secret value of four or more characters is replaced with <code>[redacted]</code> (for a multi-line value, each of its lines of four or more characters as well). Shorter values are left alone. Projects without secrets keep the direct, unfiltered log path.</p>
+
+        <h3>Managing secrets</h3>
+<pre data-lang="sh"><code>webhookr secrets list --id myapp            # keys, sources, updated times — never values
+webhookr secrets set --id myapp SMTP_KEY 'smtp-password'
+echo 'smtp-password' | webhookr secrets set --id myapp SMTP_KEY   # no value: read stdin
+webhookr secrets get --id myapp SMTP_KEY    # print the raw value
+webhookr secrets unset --id myapp SMTP_KEY</code></pre>
+        <p><code>secrets list</code> also shows the Infisical source and the summary of the last import. Values are only ever printed by <code>secrets get</code>.</p>
+        <p>In the web admin UI, the project page has a <strong>Secrets</strong> card: the keys with their source (manual or Infisical) and updated time, a form to set a key, a delete button per key, the last import summary, an <strong>Import from Infisical</strong> button once a source is configured, and the <strong>Infisical source</strong> form. Connections are managed under <strong>Settings → Infisical</strong>. Secret values are never rendered anywhere in the UI, not even as masked prefixes.</p>
+
+        <h3>Infisical</h3>
+        <p>A project can import its deploy secrets from <a href="https://infisical.com">Infisical</a> instead of entering them by hand. The Infisical source is set per project, not per branch: every branch of a multi-branch project deploys with the same secrets.</p>
+        <p>In Infisical, create a <strong>Machine Identity</strong> with the <strong>Universal Auth</strong> method and give it read access to the project's environment. Then add the connection:</p>
+<pre data-lang="sh"><code>webhookr infisical add --id cloud \
+  --client-id &lt;client-id&gt; \
+  --site-url https://app.infisical.com
+
+# omit --client-secret to read it from stdin:
+echo '&lt;client-secret&gt;' | webhookr infisical add --id cloud --client-id &lt;client-id&gt;</code></pre>
+        <p>The site URL defaults to <code>https://app.infisical.com</code>; the EU cloud is <code>https://eu.infisical.com</code>, and a self-hosted instance uses its own URL. <code>webhookr infisical list</code> shows connections and which projects use them (never the client secret), <code>webhookr infisical test --id cloud</code> checks the login, and <code>webhookr infisical remove --id cloud</code> refuses while a project still uses the connection.</p>
+        <p>Point the project at a source:</p>
+<pre data-lang="sh"><code>webhookr secrets source --id myapp \
+  --connection cloud \
+  --project-id &lt;infisical-project-id&gt; \
+  --environment prod \
+  --path / \
+  --recursive true \
+  --sync-on-deploy true</code></pre>
+        <p><code>--environment</code> is the Infisical environment slug, <code>--path</code> the folder within the project (default <code>/</code>), and <code>--recursive true</code> includes nested folders. <code>--clear</code> removes the source again.</p>
+        <p>Import now with <code>webhookr secrets import --id myapp</code>, or let <code>--sync-on-deploy true</code> import at the start of every deploy. Import behaviour:</p>
+        <ul>
+          <li><strong>Sync on deploy.</strong> Every run with the flag on imports first; the run log records <code># infisical: imported 5, removed 2</code> (plus <code>, skipped 1</code> when keys were skipped). A failed sync is logged as an error, the log then notes <code># using the last imported secret values</code>, and the run continues with those values instead of failing.</li>
+          <li><strong>Manual values win.</strong> An import never overwrites a key you set yourself; it is skipped and reported as kept. Unset the key to take the imported value instead.</li>
+          <li><strong>Removals are followed.</strong> Keys that have disappeared from Infisical are removed from the project on the next import — but only keys an import wrote; manual values stay.</li>
+          <li><strong>References and imports are expanded.</strong> Fetching asks Infisical to expand secret references and include imported secrets, so the stored value is the resolved one.</li>
+        </ul>
       </section>
 
       <!-- ===== Rollback ===== -->
