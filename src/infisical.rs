@@ -117,9 +117,6 @@ pub async fn login(conn: &InfisicalConnection) -> Result<String> {
     Ok(parsed.access_token)
 }
 
-// Used by `webhookr infisical test` and the settings page Test button,
-// which land on top of this commit.
-#[allow(dead_code)]
 /// Check a connection by authenticating with it.
 pub async fn test_connection(conn: &InfisicalConnection) -> Result<()> {
     login(conn).await.map(|_| ())

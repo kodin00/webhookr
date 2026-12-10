@@ -1038,8 +1038,6 @@ pub struct InfisicalConnection {
 }
 
 impl InfisicalConnection {
-    // Used by the CLI and the web UI, which land on top of this commit.
-    #[allow(dead_code)]
     /// Sanity checks before a connection can be used.
     pub fn validate(&self) -> Result<()> {
         // The rule is checked on `id` exactly as stored: a space is not in the
@@ -1258,9 +1256,6 @@ impl AppConfig {
     }
 
     /// Insert or replace an Infisical connection keyed by `id`.
-    // The connection-management methods below are the CLI/web API surface
-    // (spec sections 6-7), which lands on top of this commit.
-    #[allow(dead_code)]
     pub fn upsert_infisical_connection(&mut self, connection: InfisicalConnection) {
         match self
             .infisical_connections
@@ -1275,8 +1270,6 @@ impl AppConfig {
     /// Remove an Infisical connection by id. Callers must refuse while
     /// [`Self::projects_using_infisical`] is non-empty, so no project is left
     /// pointing at a connection that no longer exists.
-    // CLI/web API surface (spec sections 6-7).
-    #[allow(dead_code)]
     pub fn remove_infisical_connection(&mut self, id: &str) -> Option<InfisicalConnection> {
         let id = id.trim();
         match self.infisical_connections.iter().position(|c| c.id == id) {
@@ -1286,8 +1279,6 @@ impl AppConfig {
     }
 
     /// Ids of the projects whose Infisical source names `id`.
-    // CLI/web API surface (spec sections 6-7).
-    #[allow(dead_code)]
     pub fn projects_using_infisical(&self, id: &str) -> Vec<String> {
         let id = id.trim();
         self.projects
@@ -1305,8 +1296,6 @@ impl AppConfig {
     /// UI and by the CLI, deliberately kept out of [`ProjectConfig::validate`]
     /// so removing a connection can never block the deploys it fed — those
     /// keep running on their last imported values.
-    // CLI/web API surface (spec sections 6-7).
-    #[allow(dead_code)]
     pub fn infisical_problem(&self, project: &ProjectConfig) -> Option<String> {
         if !project.infisical.is_configured() {
             return None;

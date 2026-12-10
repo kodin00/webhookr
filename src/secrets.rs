@@ -86,17 +86,12 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
-    // The per-entry methods below are the CLI/web API surface (spec
-    // sections 6-7), which lands on top of this commit.
-    #[allow(dead_code)]
     /// A project's secrets, when it has any.
     pub fn project(&self, id: &str) -> Option<&ProjectSecrets> {
         self.projects.get(id)
     }
 
     /// Store one value, validating the name and stamping `updated_at`.
-    // CLI/web API surface (spec sections 6-7).
-    #[allow(dead_code)]
     pub fn set(
         &mut self,
         project: &str,
@@ -119,8 +114,6 @@ impl SecretStore {
     }
 
     /// Remove one value. `true` when it existed.
-    // CLI/web API surface (spec sections 6-7).
-    #[allow(dead_code)]
     pub fn unset(&mut self, project: &str, key: &str) -> bool {
         self.projects
             .get_mut(project)
@@ -359,7 +352,7 @@ mod tests {
         for bad in ["lower-case", "1ABC", "has space", "dot.name", "", "KEY="] {
             assert!(validate_key(bad).is_err(), "{bad:?} must be refused");
         }
-        // The error names the key's flaw, as the spec's example shows.
+        // The error names what is wrong with the key.
         let error = validate_key("lower-case").unwrap_err().to_string();
         assert!(error.contains("environment variable"), "{error}");
 
