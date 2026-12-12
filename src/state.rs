@@ -2,10 +2,11 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use crate::config;
 
@@ -15,6 +16,21 @@ use crate::config;
 /// `append_run` async, which would ripple through `finalize` and
 /// `executor::run` for the sake of a sub-millisecond critical section.
 static RUNS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Records whose last write to the index failed — a full disk, typically —
+/// keyed by run id. [`load_runs`] lays them over what is on disk, so a run
+/// that finished (or was cancelled) while nothing could be written still
+/// reads as finished in this process instead of `running` forever, and the
+/// next write that lands persists them.
+static UNSAVED: LazyLock<Mutex<HashMap<String, RunRecord>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn keep_unsaved(records: impl IntoIterator<Item = RunRecord>) {
+    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    for record in records {
+        unsaved.insert(record.id.clone(), record);
+    }
+}
 
 /// One recorded execution of a project (git pull + command).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +116,19 @@ pub fn run_log_path(run_id: &str) -> PathBuf {
 /// A file that fails to parse is moved aside to `runs.json.corrupt` rather than
 /// silently discarded, so the history is recoverable by hand.
 pub fn load_runs() -> Vec<RunRecord> {
+    let mut runs = load_saved_runs();
+    let unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if !unsaved.is_empty() {
+        for record in unsaved.values() {
+            upsert_run(&mut runs, record.clone());
+        }
+        runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    }
+    runs
+}
+
+/// The index as it is on disk, without records still waiting to be written.
+fn load_saved_runs() -> Vec<RunRecord> {
     let path = runs_path();
     let Ok(text) = fs::read_to_string(&path) else {
         return Vec::new();
@@ -131,7 +160,10 @@ fn save_runs_inner(runs: &[RunRecord]) -> Result<()> {
     sorted.sort_by(|a, b| b.started_at.cmp(&a.started_at));
     sorted.truncate(500);
     let text = serde_json::to_string_pretty(&sorted)?;
-    config::write_atomic(&runs_path(), &text, false)
+    config::write_atomic(&runs_path(), &text, false)?;
+    // `runs` came from `load_runs`, so it carried every unsaved record too.
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    Ok(())
 }
 
 /// Append (or replace) a run record in the index, keyed by run id.
@@ -141,8 +173,8 @@ fn save_runs_inner(runs: &[RunRecord]) -> Result<()> {
 pub fn append_run(record: RunRecord) -> Result<()> {
     let _guard = RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut runs = load_runs();
-    upsert_run(&mut runs, record);
-    save_runs_inner(&runs)
+    upsert_run(&mut runs, record.clone());
+    save_runs_inner(&runs).inspect_err(|_| keep_unsaved([record]))
 }
 
 /// Drop any record with this id, then add this one. Pure, so the
@@ -161,15 +193,15 @@ fn upsert_run(runs: &mut Vec<RunRecord>, record: RunRecord) {
 pub fn mark_interrupted_runs() -> Result<()> {
     let _guard = RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut runs = load_runs();
-    let mut changed = false;
+    let mut changed = Vec::new();
     for run in runs.iter_mut().filter(|r| r.status == "running") {
         run.status = "interrupted".to_string();
         run.finished_at = Some(crate::util::now_iso());
         run.message = "daemon restarted while this run was in flight".to_string();
-        changed = true;
+        changed.push(run.clone());
     }
-    if changed {
-        save_runs_inner(&runs)?;
+    if !changed.is_empty() {
+        save_runs_inner(&runs).inspect_err(|_| keep_unsaved(changed))?;
     }
     Ok(())
 }
@@ -184,16 +216,16 @@ pub fn mark_interrupted_runs() -> Result<()> {
 pub fn force_cancel_run(run_id: &str) -> Result<()> {
     let _guard = RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut runs = load_runs();
-    let mut changed = false;
+    let mut changed = Vec::new();
     for run in runs.iter_mut().filter(|r| r.id == run_id && r.status == "running") {
         run.status = "cancelled".to_string();
         run.finished_at = Some(crate::util::now_iso());
         run.message = "cancelled from the web UI (run started elsewhere or was orphaned)"
             .to_string();
-        changed = true;
+        changed.push(run.clone());
     }
-    if changed {
-        save_runs_inner(&runs)?;
+    if !changed.is_empty() {
+        save_runs_inner(&runs).inspect_err(|_| keep_unsaved(changed))?;
     }
     Ok(())
 }

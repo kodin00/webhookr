@@ -407,6 +407,7 @@ label.checkbox:hover .checkbox-box { border-color: var(--accent); }
 }
 .alert-error { color: var(--fail); border-color: var(--fail); }
 .alert-ok { color: var(--ok); border-color: var(--ok); }
+.alert-warn { color: var(--warn); border-color: var(--warn); }
 .error { color: var(--fail); }
 
 /* ----- tables ----------------------------------------------------------- */

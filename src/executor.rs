@@ -360,18 +360,21 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
         SyncMode::AsIs => "deploy",
         SyncMode::Rollback { .. } => "rollback",
     };
-    writeln!(
+    // Log writes from here on are best-effort: a full disk must fail the run
+    // with a clear message (each step checks free space before it starts),
+    // not abort it before a record of the failure exists.
+    let _ = writeln!(
         log,
         "# webhookr {action} {id} for {} started {started_at}",
         p.name
-    )?;
+    );
     // Recorded in the log too, so the raw log answers "why did this run"
     // on its own. The '#' keeps it out of the summary line.
     if !p.branch.trim().is_empty() {
-        writeln!(log, "# branch: {}", p.branch.trim())?;
+        let _ = writeln!(log, "# branch: {}", p.branch.trim());
     }
     if let Some(source) = trigger.source.as_deref() {
-        writeln!(log, "# trigger: {source}")?;
+        let _ = writeln!(log, "# trigger: {source}");
     }
 
     // The run a rollback undoes, recorded on both the `running` record and the
@@ -501,7 +504,7 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
             // plainly rather than letting a silent skip read as a restored
             // database.
             None => {
-                writeln!(log, "# no database detected — rolling back code only")?;
+                let _ = writeln!(log, "# no database detected — rolling back code only");
                 None
             }
         },
@@ -730,9 +733,15 @@ async fn deploy_phase(
 ) -> (&'static str, github::State, String) {
     let outcome = match deploy(p, env, redactor, log, cancel).await {
         Ok(outcome) => outcome,
+        // The error is the summary: on a full disk the log may not have
+        // taken it, and its last line would be some unrelated output.
         Err(error) => {
             let _ = writeln!(log, "--- deployment error ---\n{error:#}");
-            ExecOutcome::Ran(false)
+            return (
+                "failed",
+                github::State::Failure,
+                truncate(&format!("{error:#}")),
+            );
         }
     };
     match outcome {
@@ -1401,6 +1410,14 @@ pub(crate) async fn exec_streams(
             })?));
     }
 
+    // Refuse to start a step on a full disk: it would only hang on its first
+    // write, and the operator would see a run stuck at `running`.
+    let watched = crate::disk::watched_paths(Path::new(cwd));
+    if let Some(message) = crate::disk::low_space(&watched, crate::disk::MIN_FREE_BYTES) {
+        let _ = writeln!(log, "--- {label} not started: {message} ---");
+        bail!(message);
+    }
+
     let mut child = command
         .current_dir(cwd)
         // Turn credential/host-key prompts into fast failures instead of hangs.
@@ -1409,7 +1426,7 @@ pub(crate) async fn exec_streams(
         .spawn()
         .with_context(|| format!("failed to spawn {label}"))?;
 
-    let mut readers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut readers: Vec<tokio::task::JoinHandle<Option<std::io::Error>>> = Vec::new();
     if let Some(redactor) = redactor {
         if let (Some(stream), Some(handle)) = (child.stdout.take(), reader_out_log) {
             readers.push(spawn_redacted_reader(stream, redactor.clone(), handle));
@@ -1419,59 +1436,102 @@ pub(crate) async fn exec_streams(
         }
     }
 
-    let status = tokio::select! {
-        biased;
-        // A stored permit from `cancel_run` makes this fire even if the cancel
-        // arrived before this step began awaiting.
-        () = cancel.notified() => {
-            let _ = child.kill().await;
-            // Reap the killed child so it does not linger as a zombie.
-            let _ = child.wait().await;
-            drain_readers(&mut readers).await;
-            return Ok(ExecOutcome::Cancelled);
+    let mut disk_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + crate::disk::CHECK_EVERY,
+        crate::disk::CHECK_EVERY,
+    );
+    disk_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let status = loop {
+        tokio::select! {
+            biased;
+            // A stored permit from `cancel_run` makes this fire even if the
+            // cancel arrived before this step began awaiting.
+            () = cancel.notified() => {
+                let _ = child.kill().await;
+                // Reap the killed child so it does not linger as a zombie.
+                let _ = child.wait().await;
+                drain_readers(&mut readers).await;
+                return Ok(ExecOutcome::Cancelled);
+            }
+            status = child.wait() => break status,
+            // A step that fills the disk tends to stall rather than exit, so
+            // stop it and say why instead of waiting for someone to cancel.
+            _ = disk_check.tick() => {
+                let low = crate::disk::low_space(&watched, crate::disk::MIN_FREE_BYTES);
+                if let Some(message) = low {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    drain_readers(&mut readers).await;
+                    let _ = writeln!(log, "--- {label} stopped: {message} ---");
+                    bail!(message);
+                }
+            }
         }
-        status = child.wait() => status,
     };
     let status = status.with_context(|| format!("failed to spawn {label}"))?;
-    drain_readers(&mut readers).await;
+    if let Some(error) = drain_readers(&mut readers).await {
+        if crate::disk::is_disk_full_io(&error) {
+            bail!("server is out of disk space: could not write {label}'s output to the run log");
+        }
+        return Err(error)
+            .with_context(|| format!("could not write {label}'s output to the run log"));
+    }
     Ok(ExecOutcome::Ran(status.success()))
 }
 
 /// Stream one piped child stream through the redactor into the run log, one
 /// line at a time, so live tailing still works while a build runs.
+///
+/// A failed write (a full disk) does not stop the reader: it keeps draining
+/// the pipe and discards the output, because a reader that hangs up kills the
+/// child with SIGPIPE halfway through its step. The first write error is
+/// handed back so the step fails with it, rather than with whatever line the
+/// log last managed to take.
 fn spawn_redacted_reader(
     stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     redactor: crate::secrets::Redactor,
     mut log: std::fs::File,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<Option<std::io::Error>> {
     use tokio::io::AsyncBufReadExt;
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(stream);
         let mut line = String::new();
+        let mut write_error = None;
         loop {
             line.clear();
             match reader.read_line(&mut line).await {
                 // EOF or a read error ends the stream; a final line without a
                 // trailing newline is written as-is.
                 Ok(0) | Err(_) => break,
+                Ok(_) if write_error.is_some() => {}
                 Ok(_) => {
-                    if log.write_all(redactor.redact(&line).as_bytes()).is_err() {
-                        break;
+                    if let Err(error) = log.write_all(redactor.redact(&line).as_bytes()) {
+                        write_error = Some(error);
                     }
                 }
             }
         }
+        write_error
     })
 }
 
 /// Wait for the piped readers to finish. The child has exited by now, so its
 /// pipe ends are closed and the readers reach EOF almost immediately — unless
 /// a grandchild inherited the pipe and is still running, which no deploy
-/// should wait behind. Bound the drain so the run moves on.
-async fn drain_readers(readers: &mut Vec<tokio::task::JoinHandle<()>>) {
+/// should wait behind. Bound the drain so the run moves on. Returns the first
+/// error a reader hit writing to the log.
+async fn drain_readers(
+    readers: &mut Vec<tokio::task::JoinHandle<Option<std::io::Error>>>,
+) -> Option<std::io::Error> {
+    let mut first = None;
     for reader in readers.drain(..) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader).await;
+        if let Ok(Ok(Some(error))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader).await
+        {
+            first.get_or_insert(error);
+        }
     }
+    first
 }
 
 fn last_error(prefix: &str, log_path: &Path) -> String {
@@ -1555,11 +1615,16 @@ fn finalize(
         branch,
     };
 
-    writeln!(
+    let _ = writeln!(
         log,
         "# webhookr run {id} finished ({status}) in {duration_ms}ms"
-    )?;
-    crate::state::append_run(record.clone())?;
+    );
+    // A failed write (a full disk, say) must not lose the outcome: the
+    // history keeps the record in memory until a later write lands, so the
+    // run still leaves `running` and notifications still go out.
+    if let Err(error) = crate::state::append_run(record.clone()) {
+        eprintln!("webhookr: could not record run {id}: {error:#}");
+    }
     Ok(record)
 }
 
@@ -1926,6 +1991,52 @@ mod tests {
             rollback_to: None,
             branch: None,
         }
+    }
+
+    /// A run log that stops taking writes (a full disk) fails the step with
+    /// that write error: the redacting reader keeps draining the pipe, so a
+    /// chatty child runs to the end, and the error says what went wrong.
+    #[tokio::test]
+    async fn an_unwritable_log_fails_the_step_with_the_write_error() {
+        use std::time::Duration;
+
+        let root =
+            std::env::temp_dir().join(format!("webhookr-full-{}", crate::util::new_run_id()));
+        fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("run.log");
+        fs::write(&log_path, "").unwrap();
+        // Read-only: every write to it fails, as one on a full disk would.
+        let mut log = fs::File::open(&log_path).unwrap();
+
+        // Far more than a pipe buffer holds, so the reader must keep draining
+        // long after its first failed write.
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done");
+        let redactor = crate::secrets::Redactor::new(["s3cr3t-value"]);
+        let cancel = tokio::sync::Notify::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::exec_streams(
+                command,
+                &root.to_string_lossy(),
+                "chatty",
+                None,
+                None,
+                &mut log,
+                &cancel,
+                Some(&redactor),
+            ),
+        )
+        .await
+        .expect("the step did not finish on an unwritable log");
+        let error = outcome.expect_err("an unwritable log must fail the step");
+        assert!(
+            format!("{error:#}").contains("could not write chatty's output to the run log"),
+            "{error:#}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Cancelling mid-run kills the child and returns `Cancelled`, so the run

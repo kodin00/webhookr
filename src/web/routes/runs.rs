@@ -287,7 +287,13 @@ pub async fn raw(Path(run_id): Path<String>) -> Result<Response, WebError> {
 /// the record when its own `finalize` lands.
 pub async fn cancel(Path(run_id): Path<String>) -> Result<Response, WebError> {
     if !executor::cancel_run(&run_id) {
-        crate::state::force_cancel_run(&run_id)?;
+        // On a full disk the record is still closed in memory, so the run
+        // page shows it cancelled and the banner says why nothing saved.
+        if let Err(error) = crate::state::force_cancel_run(&run_id) {
+            if !crate::disk::is_disk_full(&error) {
+                return Err(error.into());
+            }
+        }
     }
     Ok(Redirect::to(&format!("/runs/{run_id}")).into_response())
 }

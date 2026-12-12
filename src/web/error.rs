@@ -36,7 +36,14 @@ impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         // `{:#}` includes the anyhow context chain, which is where the useful
         // detail lives ("failed to write config at ...: permission denied").
-        let detail = format!("{:#}", self.error);
+        let detail = if crate::disk::is_disk_full(&self.error) {
+            format!(
+                "The server is out of disk space — free some space and try again. ({:#})",
+                self.error
+            )
+        } else {
+            format!("{:#}", self.error)
+        };
         let body = super::views::page(
             "Error",
             html! {
