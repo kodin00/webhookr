@@ -99,7 +99,7 @@ impl Drop for CancelGuard {
 
 /// Whether a step ran to completion or was cancelled mid-flight.
 #[derive(Debug)]
-enum ExecOutcome {
+pub(crate) enum ExecOutcome {
     Ran(bool),
     Cancelled,
 }
@@ -218,7 +218,8 @@ pub async fn manual_backup(p: &ProjectConfig) -> Result<crate::backup::Backup> {
     // A fresh signal that nothing ever trips: a manual backup runs to
     // completion, it is not cancellable like a run's steps.
     let cancel = tokio::sync::Notify::new();
-    crate::backup::dump(p, &db, "", "manual", &mut log, &cancel).await
+    let secret_env = crate::secrets::env_for_project(&p.id);
+    crate::backup::dump(p, &db, "", "manual", &mut log, &cancel, &secret_env).await
 }
 
 /// Roll the checkout back to the commit a past run deployed, redeploy it, and
@@ -407,6 +408,14 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
         eprintln!("webhookr: could not record run start: {error:#}");
     }
 
+    // Deploy secrets, before any git or backup step touches anything: sync
+    // from Infisical when the project asks for it (forward deploys and
+    // rollbacks alike), then load the values this run injects. The database
+    // half below and the deploy itself must see the same values, so they are
+    // loaded once here and threaded through both.
+    let secret_env = sync_secrets(p, &mut log).await;
+    let redactor = build_redactor(&secret_env);
+
     // The database half, before any git step touches the checkout: a forward
     // run dumps (so a later rollback has data to restore); a rollback with
     // `restore_db` takes a safety dump of what is about to be overwritten and
@@ -421,7 +430,17 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
         SyncMode::Forward if p.database.backups => {
             match backup::database_for(p).await {
                 Some(db) => {
-                    match backup::dump(p, &db, &id, "pre-deploy", &mut log, cancel.notify()).await {
+                    match backup::dump(
+                        p,
+                        &db,
+                        &id,
+                        "pre-deploy",
+                        &mut log,
+                        cancel.notify(),
+                        &secret_env,
+                    )
+                    .await
+                    {
                         // Ok: the dump has already written its own step lines
                         // into the log, and the backup the rollback will want
                         // is now on disk.
@@ -446,7 +465,7 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
                 // The safety dump first: restoring is the one destructive step
                 // in a rollback, so it never runs without a copy of the
                 // current (bad) state already on disk.
-                match backup::dump(p, &db, &id, "pre-rollback", &mut log, cancel.notify()).await {
+                match backup::dump(p, &db, &id, "pre-rollback", &mut log, cancel.notify(), &secret_env).await {
                     Err(error) => {
                         let _ = writeln!(log, "--- database backup error ---\n{error:#}");
                         Some(format!("pre-rollback database backup failed: {error:#}"))
@@ -456,8 +475,15 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
                             "no pre-deploy backup recorded for run {run_id} — rerun the rollback with the database restore disabled"
                         )),
                         Some(pre_deploy) => {
-                            match backup::restore(p, &db, &pre_deploy, &mut log, cancel.notify())
-                                .await
+                            match backup::restore(
+                                p,
+                                &db,
+                                &pre_deploy,
+                                &mut log,
+                                cancel.notify(),
+                                &secret_env,
+                            )
+                            .await
                             {
                                 Ok(()) => None,
                                 Err(error) => {
@@ -591,7 +617,17 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
             }
         };
         match synced {
-            None => deploy_phase(p, &mut log, &log_path, cancel.notify()).await,
+            None => {
+                deploy_phase(
+                    p,
+                    &secret_env,
+                    redactor.as_ref(),
+                    &mut log,
+                    &log_path,
+                    cancel.notify(),
+                )
+                .await
+            }
             // The source could never be fetched, so the deployment did not run
             // at all. That is what GitHub's `error` means, as against a deploy
             // that ran and failed.
@@ -621,7 +657,15 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
                         reporter.pending(&head, Some(&mut log)).await;
                     }
                 }
-                deploy_phase(p, &mut log, &log_path, cancel.notify()).await
+                deploy_phase(
+                    p,
+                    &secret_env,
+                    redactor.as_ref(),
+                    &mut log,
+                    &log_path,
+                    cancel.notify(),
+                )
+                .await
             }
         }
     };
@@ -678,11 +722,13 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
 /// not a reason to lose the run's outcome.
 async fn deploy_phase(
     p: &ProjectConfig,
+    env: &[(String, String)],
+    redactor: Option<&crate::secrets::Redactor>,
     log: &mut std::fs::File,
     log_path: &Path,
     cancel: &Notify,
 ) -> (&'static str, github::State, String) {
-    let outcome = match deploy(p, log, cancel).await {
+    let outcome = match deploy(p, env, redactor, log, cancel).await {
         Ok(outcome) => outcome,
         Err(error) => {
             let _ = writeln!(log, "--- deployment error ---\n{error:#}");
@@ -838,12 +884,14 @@ async fn switch_for_redeploy(
     );
     let mut command = Command::new("git");
     command.args(&checkout);
-    Some(match exec(command, &p.path, "git checkout", log, cancel).await {
-        Err(error) => Err(format!("failed to run git checkout: {error:#}")),
-        Ok(ExecOutcome::Cancelled) => Ok(SyncOutcome::Cancelled),
-        Ok(ExecOutcome::Ran(true)) => Ok(SyncOutcome::Done),
-        Ok(ExecOutcome::Ran(false)) => Err(last_error("git checkout failed", log_path)),
-    })
+    Some(
+        match exec(command, &p.path, "git checkout", log, cancel, None).await {
+            Err(error) => Err(format!("failed to run git checkout: {error:#}")),
+            Ok(ExecOutcome::Cancelled) => Ok(SyncOutcome::Cancelled),
+            Ok(ExecOutcome::Ran(true)) => Ok(SyncOutcome::Done),
+            Ok(ExecOutcome::Ran(false)) => Err(last_error("git checkout failed", log_path)),
+        },
+    )
 }
 
 /// Whether the checkout has an already-fetched `origin/<branch>`.
@@ -901,7 +949,7 @@ async fn sync_project(
             p.repository.as_str(),
             p.path.as_str(),
         ]);
-        return match exec(command, &cwd, "git clone", log, cancel).await {
+        return match exec(command, &cwd, "git clone", log, cancel, None).await {
             Err(error) => Err(format!("failed to run git clone: {error:#}")),
             Ok(ExecOutcome::Cancelled) => Ok(SyncOutcome::Cancelled),
             Ok(ExecOutcome::Ran(true)) => Ok(SyncOutcome::Done),
@@ -943,7 +991,7 @@ async fn sync_project(
         let label = format!("git {step}");
         let mut command = git_command(&token);
         command.args(&args);
-        match exec(command, &p.path, &label, log, cancel).await {
+        match exec(command, &p.path, &label, log, cancel, None).await {
             Err(error) => return Err(format!("failed to run {label}: {error:#}")),
             Ok(ExecOutcome::Cancelled) => return Ok(SyncOutcome::Cancelled),
             Ok(ExecOutcome::Ran(false)) => {
@@ -1035,7 +1083,7 @@ async fn rollback_sync(
         let label = format!("git {step}");
         let mut command = git_command(&token);
         command.args(&args);
-        match exec(command, &p.path, &label, log, cancel).await {
+        match exec(command, &p.path, &label, log, cancel, None).await {
             Err(error) => return Err(format!("failed to run {label}: {error:#}")),
             Ok(ExecOutcome::Cancelled) => return Ok(SyncOutcome::Cancelled),
             Ok(ExecOutcome::Ran(false)) => {
@@ -1047,8 +1095,67 @@ async fn rollback_sync(
     Ok(SyncOutcome::Done)
 }
 
+/// Sync a project's deploy secrets from Infisical when the project asks for
+/// it, then load the stored values to inject into this run.
+///
+/// Both halves are best-effort: a failed sync logs the error and the run
+/// continues on the last imported values (the values are still there — an
+/// import never deletes them when it cannot fetch), and an unreadable store
+/// injects nothing rather than failing the deploy. Values are never logged;
+/// only the key names are, so the log answers "what did this run inject".
+async fn sync_secrets(p: &ProjectConfig, log: &mut std::fs::File) -> Vec<(String, String)> {
+    if p.infisical.is_configured() && p.infisical.sync_on_deploy {
+        match crate::infisical::import_project(&p.id).await {
+            Ok(info) => {
+                let mut line = format!(
+                    "# infisical: imported {}, removed {}",
+                    info.imported, info.removed
+                );
+                if !info.skipped.is_empty() {
+                    line.push_str(&format!(", skipped {}", info.skipped.len()));
+                }
+                let _ = writeln!(log, "{line}");
+            }
+            Err(error) => {
+                let _ = writeln!(log, "--- infisical sync error ---\n{error:#}");
+                let _ = writeln!(log, "# using the last imported secret values");
+            }
+        }
+    }
+    let pairs = crate::secrets::env_for_project(&p.id);
+    if !pairs.is_empty() {
+        let keys = pairs
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(log, "# secrets: {} injected ({keys})", pairs.len());
+    }
+    pairs
+}
+
+/// The log redactor for this run's injected values, when there is anything
+/// worth redacting.
+fn build_redactor(env: &[(String, String)]) -> Option<crate::secrets::Redactor> {
+    let redactor = crate::secrets::Redactor::new(env.iter().map(|(_, value)| value.as_str()));
+    (!redactor.is_empty()).then_some(redactor)
+}
+
+/// The project's deploy secrets as command environment variables.
+fn apply_secret_env(command: &mut Command, env: &[(String, String)]) {
+    for (key, value) in env {
+        command.env(key, value);
+    }
+}
+
+/// Inject the project's deploy secrets into the deploy command: exported into
+/// a custom `sh -c` (after the env file's pairs, so secrets win), and into the
+/// environment of every `docker compose` invocation, where Compose
+/// interpolates them into `${VAR}` references.
 async fn deploy(
     p: &ProjectConfig,
+    env: &[(String, String)],
+    redactor: Option<&crate::secrets::Redactor>,
     log: &mut std::fs::File,
     cancel: &Notify,
 ) -> Result<ExecOutcome> {
@@ -1081,7 +1188,19 @@ async fn deploy(
         if p.deploy_preset == "compose_pull" {
             let mut pull = base.clone();
             pull.push("pull");
-            match run_command("docker", &pull, &p.path, "docker compose pull", log, cancel).await? {
+            let mut command = Command::new("docker");
+            command.args(&pull);
+            apply_secret_env(&mut command, env);
+            match exec(
+                command,
+                &p.path,
+                "docker compose pull",
+                log,
+                cancel,
+                redactor,
+            )
+            .await?
+            {
                 ExecOutcome::Cancelled => return Ok(ExecOutcome::Cancelled),
                 ExecOutcome::Ran(false) => return Ok(ExecOutcome::Ran(false)),
                 ExecOutcome::Ran(true) => {}
@@ -1093,7 +1212,10 @@ async fn deploy(
             up.push("--build");
         }
         up.push("--remove-orphans");
-        run_command("docker", &up, &p.path, "docker compose up", log, cancel).await
+        let mut command = Command::new("docker");
+        command.args(&up);
+        apply_secret_env(&mut command, env);
+        exec(command, &p.path, "docker compose up", log, cancel, redactor).await
     } else {
         let mut command = Command::new("sh");
         command.args(["-c", p.command.as_str()]);
@@ -1113,7 +1235,9 @@ async fn deploy(
             }
             command.env("WEBHOOKR_ENV_FILE", env_file);
         }
-        exec(command, &p.path, "custom command", log, cancel).await
+        // Deploy secrets come last so they win over the env file.
+        apply_secret_env(&mut command, env);
+        exec(command, &p.path, "custom command", log, cancel, redactor).await
     }
 }
 
@@ -1176,28 +1300,13 @@ fn git_command(token: &str) -> Command {
     command
 }
 
-/// Run one command, streaming its output straight into the run log.
+/// Run one command, streaming its output into the run log.
 ///
-/// The child inherits duplicated descriptors of the log file, which was opened
-/// with `O_APPEND`. Every write from the child therefore appends atomically and
-/// lands in the file *as it is produced*, which is what makes live tailing work
-/// — `.output()` would buffer a ten-minute `docker compose up --build` until it
-/// exited. Sharing one append-mode description also means stdout and stderr
-/// interleave chronologically without a drain task or a pipe-buffer deadlock.
-async fn run_command(
-    program: &str,
-    args: &[&str],
-    cwd: &str,
-    label: &str,
-    log: &mut std::fs::File,
-    cancel: &Notify,
-) -> Result<ExecOutcome> {
-    let mut command = Command::new(program);
-    command.args(args);
-    exec(command, cwd, label, log, cancel).await
-}
-
-/// Run a pre-built command, streaming its output into the run log.
+/// With no deploy secrets (`redactor` is `None`) the child inherits
+/// duplicated descriptors of the log file, which was opened with `O_APPEND` —
+/// output lands in the file as it is produced, which is what makes live
+/// tailing work. With secrets to protect, each stream is piped line by line
+/// through the redactor into the log instead (see [`exec_streams`]).
 ///
 /// Awaits the child in a `select!` against the run's cancel signal: a cancel
 /// kills the child (and reaps it, so no zombie) and returns
@@ -1205,30 +1314,110 @@ async fn run_command(
 /// and free the per-project lock. `kill_on_drop` is still set as a backstop,
 /// but the cancel path reaps the child explicitly.
 async fn exec(
-    mut command: Command,
+    command: Command,
     cwd: &str,
     label: &str,
     log: &mut std::fs::File,
     cancel: &Notify,
+    redactor: Option<&crate::secrets::Redactor>,
 ) -> Result<ExecOutcome> {
     writeln!(log, "--- {label} ---")?;
-    let stdout = log
-        .try_clone()
-        .with_context(|| format!("failed to attach log to {label}"))?;
-    let stderr = log
-        .try_clone()
-        .with_context(|| format!("failed to attach log to {label}"))?;
+    let outcome = exec_streams(command, cwd, label, None, None, log, cancel, redactor).await?;
+    if matches!(outcome, ExecOutcome::Cancelled) {
+        let _ = writeln!(log, "--- {label} cancelled ---");
+    }
+    Ok(outcome)
+}
+
+/// Spawn a child and route its log-bound streams.
+///
+/// `stdout_to_file`, when given, takes the child's stdout *raw* — that is the
+/// database dump's file, where redacting would corrupt the data. Otherwise
+/// stdout goes to the run log like stderr does. With a `redactor`, both
+/// log-bound streams are piped and every line is redacted before it is
+/// written, so a value echoed by a build or an image name interpolated into a
+/// URL never reaches the run log. Without one, the streams are attached to the
+/// log file directly as they always were.
+///
+/// Honours the run's cancel signal (kill, reap, drain the readers), and always
+/// drains the piped readers before returning so the last lines are in the log
+/// by the time the caller writes the next step banner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn exec_streams(
+    mut command: Command,
+    cwd: &str,
+    label: &str,
+    stdin: Option<std::fs::File>,
+    stdout_to_file: Option<std::fs::File>,
+    log: &mut std::fs::File,
+    cancel: &Notify,
+    redactor: Option<&crate::secrets::Redactor>,
+) -> Result<ExecOutcome> {
+    let piped = redactor.is_some();
+
+    // Handles of the log for the streams that need one: attached streams take
+    // their clone at attach time, piped streams get theirs after the spawn so
+    // the reader can write into it.
+    let mut reader_out_log: Option<std::fs::File> = None;
+    let mut reader_err_log: Option<std::fs::File> = None;
+
+    match stdin {
+        Some(file) => {
+            command.stdin(Stdio::from(file));
+        }
+        None => {
+            command.stdin(Stdio::null());
+        }
+    }
+    match (stdout_to_file, piped) {
+        // Raw data (the database dump's file): never redacted, never logged.
+        (Some(file), _) => {
+            command.stdout(Stdio::from(file));
+        }
+        (None, true) => {
+            reader_out_log = Some(
+                log.try_clone()
+                    .with_context(|| format!("failed to attach the run log to {label}"))?,
+            );
+            command.stdout(Stdio::piped());
+        }
+        (None, false) => {
+            command
+                .stdout(Stdio::from(log.try_clone().with_context(|| {
+                    format!("failed to attach the run log to {label}")
+                })?));
+        }
+    }
+    if piped {
+        reader_err_log = Some(
+            log.try_clone()
+                .with_context(|| format!("failed to attach the run log to {label}"))?,
+        );
+        command.stderr(Stdio::piped());
+    } else {
+        command
+            .stderr(Stdio::from(log.try_clone().with_context(|| {
+                format!("failed to attach the run log to {label}")
+            })?));
+    }
 
     let mut child = command
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
         // Turn credential/host-key prompts into fast failures instead of hangs.
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("failed to spawn {label}"))?;
+
+    let mut readers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    if let Some(redactor) = redactor {
+        if let (Some(stream), Some(handle)) = (child.stdout.take(), reader_out_log) {
+            readers.push(spawn_redacted_reader(stream, redactor.clone(), handle));
+        }
+        if let (Some(stream), Some(handle)) = (child.stderr.take(), reader_err_log) {
+            readers.push(spawn_redacted_reader(stream, redactor.clone(), handle));
+        }
+    }
 
     let status = tokio::select! {
         biased;
@@ -1238,16 +1427,51 @@ async fn exec(
             let _ = child.kill().await;
             // Reap the killed child so it does not linger as a zombie.
             let _ = child.wait().await;
-            let _ = writeln!(log, "--- {label} cancelled ---");
+            drain_readers(&mut readers).await;
             return Ok(ExecOutcome::Cancelled);
         }
         status = child.wait() => status,
     };
-    Ok(ExecOutcome::Ran(
-        status
-            .with_context(|| format!("failed to spawn {label}"))?
-            .success(),
-    ))
+    let status = status.with_context(|| format!("failed to spawn {label}"))?;
+    drain_readers(&mut readers).await;
+    Ok(ExecOutcome::Ran(status.success()))
+}
+
+/// Stream one piped child stream through the redactor into the run log, one
+/// line at a time, so live tailing still works while a build runs.
+fn spawn_redacted_reader(
+    stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    redactor: crate::secrets::Redactor,
+    mut log: std::fs::File,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::AsyncBufReadExt;
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                // EOF or a read error ends the stream; a final line without a
+                // trailing newline is written as-is.
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if log.write_all(redactor.redact(&line).as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Wait for the piped readers to finish. The child has exited by now, so its
+/// pipe ends are closed and the readers reach EOF almost immediately — unless
+/// a grandchild inherited the pipe and is still running, which no deploy
+/// should wait behind. Bound the drain so the run moves on.
+async fn drain_readers(readers: &mut Vec<tokio::task::JoinHandle<()>>) {
+    for reader in readers.drain(..) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader).await;
+    }
 }
 
 fn last_error(prefix: &str, log_path: &Path) -> String {
@@ -1733,7 +1957,15 @@ mod tests {
                 .unwrap();
             let mut command = tokio::process::Command::new("sh");
             command.arg("-c").arg(script);
-            super::exec(command, &cwd, "sleep-test", &mut log, &cancel_for_task).await
+            super::exec(
+                command,
+                &cwd,
+                "sleep-test",
+                &mut log,
+                &cancel_for_task,
+                None,
+            )
+            .await
         });
 
         // Let the child spawn and write its pid before we cancel.

@@ -11,12 +11,12 @@ use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Mutex;
 use tokio::process::Command;
 use tokio::sync::Notify;
 
 use crate::config::{self, ProjectConfig};
+use crate::executor::{exec_streams, ExecOutcome};
 use crate::util;
 
 /// Basename of the manifest inside a project's backups directory: a JSON
@@ -343,7 +343,11 @@ pub fn backup_before_run(project_id: &str, run_id: &str) -> Option<Backup> {
 /// Output streams into `log` so the run log shows the dump happening; a
 /// cancel kills the dump child. Credentials resolve inside the container
 /// (`$POSTGRES_USER`, `$MYSQL_ROOT_PASSWORD`, …) so nothing secret reaches
-/// this process or the log.
+/// this process or the log. `env` is the project's deploy secrets: injected
+/// into the Compose invocation the same way the deploy does it, so a compose
+/// file that interpolates its database credentials from a secret resolves the
+/// same stack here, and its stderr is redacted through the run log when
+/// values are set.
 pub async fn dump(
     p: &ProjectConfig,
     db: &DbInfo,
@@ -351,6 +355,7 @@ pub async fn dump(
     label: &str,
     log: &mut File,
     cancel: &Notify,
+    env: &[(String, String)],
 ) -> Result<Backup> {
     let dir = backups_dir(&p.id);
     let file_name = dump_file_name(before_run, label);
@@ -368,42 +373,46 @@ pub async fn dump(
         .with_context(|| format!("failed to create {}", dump_path.display()))?;
 
     writeln!(log, "--- database dump → {file_name} ---")?;
-    let stderr = log
-        .try_clone()
-        .with_context(|| "failed to attach the run log to the database dump")?;
 
     let mut command = Command::new("docker");
-    command
-        .args(compose_exec_args(db, dump_command(db.kind)))
-        .current_dir(&p.path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(dump_file))
-        .stderr(Stdio::from(stderr))
-        .kill_on_drop(true);
-    let child = match command.spawn() {
-        Ok(child) => child,
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.args(compose_exec_args(db, dump_command(db.kind)));
+    // The dump's stdout is the dump file itself — raw data, never redacted —
+    // and its stderr is what the run log sees.
+    match exec_streams(
+        command,
+        &p.path,
+        "database dump",
+        None,
+        Some(dump_file),
+        log,
+        cancel,
+        redactor_for(env).as_ref(),
+    )
+    .await
+    {
         Err(error) => {
             // The dump file was created above; an empty `.sql` sitting in the
             // backups directory would be a lie.
             let _ = std::fs::remove_file(&dump_path);
-            return Err(error)
-                .with_context(|| format!("failed to spawn the database dump for {}", p.id));
+            return Err(error.context(format!("failed to spawn the database dump for {}", p.id)));
         }
-    };
-
-    match settle(child, "database dump", log, cancel).await? {
-        StepOutcome::Ran(true) => {}
-        StepOutcome::Ran(false) => {
-            let _ = writeln!(log, "--- database dump failed ---");
-            // A failed dump is a partial file; letting a later restore replay
-            // half a schema is worse than having nothing.
-            let _ = std::fs::remove_file(&dump_path);
-            bail!("database dump failed; the run log has the dump tool's output");
-        }
-        StepOutcome::Cancelled => {
-            let _ = std::fs::remove_file(&dump_path);
-            bail!("database dump cancelled");
-        }
+        Ok(outcome) => match outcome {
+            ExecOutcome::Ran(true) => {}
+            ExecOutcome::Ran(false) => {
+                let _ = writeln!(log, "--- database dump failed ---");
+                // A failed dump is a partial file; letting a later restore
+                // replay half a schema is worse than having nothing.
+                let _ = std::fs::remove_file(&dump_path);
+                bail!("database dump failed; the run log has the dump tool's output");
+            }
+            ExecOutcome::Cancelled => {
+                let _ = std::fs::remove_file(&dump_path);
+                bail!("database dump cancelled");
+            }
+        },
     }
 
     let size = dump_path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -432,14 +441,17 @@ pub async fn dump(
 /// drop/recreate the database) so tables added by the bad deploy do not
 /// survive, then pipes the dump in through the container's own client.
 /// Callers take a `pre-rollback` safety dump first — restoring is the one
-/// destructive step in a rollback.
+/// destructive step in a rollback. `env` is the project's deploy secrets,
+/// injected like the deploy does and redacted out of the log output.
 pub async fn restore(
     p: &ProjectConfig,
     db: &DbInfo,
     backup: &Backup,
     log: &mut File,
     cancel: &Notify,
+    env: &[(String, String)],
 ) -> Result<()> {
+    let redactor = redactor_for(env);
     // Dump formats are engine-specific down to the quoting, so a cross-kind
     // restore would fail half-applied at best. Refuse it before anything runs.
     if backup.kind != db.kind.as_str() {
@@ -469,6 +481,8 @@ pub async fn restore(
             None,
             log,
             cancel,
+            env,
+            redactor.as_ref(),
         )
         .await?
         {
@@ -489,6 +503,8 @@ pub async fn restore(
         None,
         log,
         cancel,
+        env,
+        redactor.as_ref(),
     )
     .await?
     {
@@ -509,6 +525,8 @@ pub async fn restore(
         Some(dump),
         log,
         cancel,
+        env,
+        redactor.as_ref(),
     )
     .await?
     {
@@ -577,42 +595,19 @@ enum StepOutcome {
     Cancelled,
 }
 
-/// Await a spawned dump/restore child in a `select!` against the run's cancel
-/// signal — the tail of executor's `exec`, factored out because the dump path
-/// wires the child's stdout to a file while every other step logs both
-/// streams. A cancel kills and reaps the child (no zombies) and reports
-/// [`StepOutcome::Cancelled`]; `kill_on_drop` on the spawn is the backstop,
-/// this path is the reaper.
-async fn settle(
-    mut child: tokio::process::Child,
-    label: &str,
-    log: &mut File,
-    cancel: &Notify,
-) -> Result<StepOutcome> {
-    let status = tokio::select! {
-        biased;
-        // A stored permit from a cancel issued before this step began
-        // awaiting fires immediately (Notify semantics), so the gap between
-        // tripping the signal and the child dying stays bounded.
-        () = cancel.notified() => {
-            let _ = child.kill().await;
-            // Reap the killed child so it does not linger as a zombie.
-            let _ = child.wait().await;
-            let _ = writeln!(log, "--- {label} cancelled ---");
-            return Ok(StepOutcome::Cancelled);
-        }
-        status = child.wait() => status,
-    };
-    Ok(StepOutcome::Ran(
-        status
-            .with_context(|| format!("failed to reap {label}"))?
-            .success(),
-    ))
+/// A log redactor for a project's deploy secrets, when there is anything
+/// worth redacting. Backups share the deploy's discipline: a value echoed by
+/// a restore step must not reach the run log.
+fn redactor_for(env: &[(String, String)]) -> Option<crate::secrets::Redactor> {
+    let redactor = crate::secrets::Redactor::new(env.iter().map(|(_, value)| value.as_str()));
+    (!redactor.is_empty()).then_some(redactor)
 }
 
 /// Run one `docker compose exec` step inside the database's service with both
 /// output streams going to the run log — the workhorse of the restore path
-/// (and of the MySQL scope probe). Cancel-aware through [`settle`].
+/// (and of the MySQL scope probe). Cancel-aware, redacts the streams through
+/// [`crate::executor::exec_streams`] when a redactor is given.
+#[allow(clippy::too_many_arguments)]
 async fn exec_step(
     p: &ProjectConfig,
     db: &DbInfo,
@@ -621,31 +616,21 @@ async fn exec_step(
     stdin: Option<File>,
     log: &mut File,
     cancel: &Notify,
+    env: &[(String, String)],
+    redactor: Option<&crate::secrets::Redactor>,
 ) -> Result<StepOutcome> {
     writeln!(log, "--- {label} ---")?;
-    let stdout = log
-        .try_clone()
-        .with_context(|| format!("failed to attach the run log to {label}"))?;
-    let stderr = log
-        .try_clone()
-        .with_context(|| format!("failed to attach the run log to {label}"))?;
-
     let mut command = Command::new("docker");
-    command
-        .args(compose_exec_args(db, inner))
-        .current_dir(&p.path)
-        .stdin(match stdin {
-            // Restore pipes the dump file in through here.
-            Some(file) => Stdio::from(file),
-            None => Stdio::null(),
-        })
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .kill_on_drop(true);
-    let child = command
-        .spawn()
-        .with_context(|| format!("failed to spawn {label}"))?;
-    settle(child, label, log, cancel).await
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.args(compose_exec_args(db, inner));
+    match crate::executor::exec_streams(command, &p.path, label, stdin, None, log, cancel, redactor)
+        .await?
+    {
+        ExecOutcome::Ran(ok) => Ok(StepOutcome::Ran(ok)),
+        ExecOutcome::Cancelled => Ok(StepOutcome::Cancelled),
+    }
 }
 
 /// The argv that reaches the database's container: the compose base built
@@ -1355,7 +1340,7 @@ mod tests {
             .unwrap();
         let cancel = tokio::sync::Notify::new();
 
-        let backup = super::dump(&project, &db, "run-1", "pre-deploy", &mut log, &cancel)
+        let backup = super::dump(&project, &db, "run-1", "pre-deploy", &mut log, &cancel, &[])
             .await
             .expect("dump succeeds");
         let dump_text = fs::read_to_string(backups_dir("dbsite").join(&backup.file)).unwrap();
@@ -1381,7 +1366,7 @@ mod tests {
             "precondition: the bad state really landed"
         );
 
-        super::restore(&project, &db, &backup, &mut log, &cancel)
+        super::restore(&project, &db, &backup, &mut log, &cancel, &[])
             .await
             .expect("restore succeeds");
 

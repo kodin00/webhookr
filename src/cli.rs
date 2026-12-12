@@ -2,12 +2,14 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 
 use crate::backup;
 use crate::cloudflare;
 use crate::config::{self, ProjectConfig};
 use crate::executor;
+use crate::infisical;
+use crate::secrets::{self, ImportInfo, SecretSource};
 use crate::server;
 use crate::state;
 use crate::tui;
@@ -150,6 +152,16 @@ pub enum Commands {
         id: String,
         #[arg(long)]
         rotate: bool,
+    },
+    /// Manage a project's deploy secrets
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+    /// Manage Infisical connections (machine identities)
+    Infisical {
+        #[command(subcommand)]
+        action: InfisicalAction,
     },
     /// Tail the latest run log for a project
     Logs {
@@ -295,6 +307,114 @@ pub enum WebAction {
     Status,
 }
 
+#[derive(Subcommand)]
+pub enum SecretsAction {
+    /// List a project's secret names, sources and updated times (never values)
+    List {
+        /// Project id
+        #[arg(long)]
+        id: String,
+    },
+    /// Set one secret; omit VALUE to read it from stdin
+    Set {
+        /// Project id
+        #[arg(long)]
+        id: String,
+        /// Secret name (an environment variable name)
+        key: String,
+        /// New value; when absent the whole of stdin is read
+        value: Option<String>,
+    },
+    /// Print one secret value in full (the only command that ever does)
+    Get {
+        /// Project id
+        #[arg(long)]
+        id: String,
+        /// Secret name
+        key: String,
+    },
+    /// Remove one secret
+    Unset {
+        /// Project id
+        #[arg(long)]
+        id: String,
+        /// Secret name
+        key: String,
+    },
+    /// Import the project's secrets from its Infisical source now
+    Import {
+        /// Project id
+        #[arg(long)]
+        id: String,
+    },
+    /// Set or clear the project's Infisical import source
+    Source {
+        /// Project id
+        #[arg(long)]
+        id: String,
+        /// Infisical connection id (see `webhookr infisical list`)
+        #[arg(long)]
+        connection: Option<String>,
+        /// Infisical project id
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Infisical environment slug, e.g. prod
+        #[arg(long)]
+        environment: Option<String>,
+        /// Folder inside the Infisical project (default /)
+        #[arg(long)]
+        path: Option<String>,
+        /// Read nested folders too: true or false
+        #[arg(long)]
+        recursive: Option<String>,
+        /// Import at the start of every deploy: true or false
+        #[arg(long)]
+        sync_on_deploy: Option<String>,
+        /// Clear the source entirely
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum InfisicalAction {
+    /// List connections and the projects using them (never the client secret)
+    List,
+    /// Add or update a connection; omit --client-secret to read it from stdin
+    Add {
+        /// Connection slug: lowercase letters, digits and '-'
+        #[arg(long)]
+        id: String,
+        /// Universal Auth client id
+        #[arg(long)]
+        client_id: String,
+        /// Universal Auth client secret; when absent the whole of stdin is read
+        #[arg(long)]
+        client_secret: Option<String>,
+        /// Infisical root URL (default: https://app.infisical.com)
+        #[arg(long)]
+        site_url: Option<String>,
+        /// Organization slug, for identities inside a sub-organization
+        #[arg(long)]
+        organization: Option<String>,
+        /// Human-friendly label
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Remove a connection (refused while a project still uses it)
+    Remove {
+        /// Connection id
+        #[arg(long)]
+        id: String,
+    },
+    /// Check a connection by authenticating with it
+    Test {
+        /// Connection id
+        #[arg(long)]
+        id: String,
+    },
+}
+
 /// Parse args and dispatch to the appropriate module.
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
@@ -392,6 +512,8 @@ async fn handle(cmd: Commands) -> Result<()> {
         Commands::Branch { action } => cmd_branch(action),
         Commands::Remove { id, yes } => cmd_remove(id, yes),
         Commands::Key { id, rotate } => cmd_key(id, rotate),
+        Commands::Secrets { action } => cmd_secrets(action).await,
+        Commands::Infisical { action } => cmd_infisical(action).await,
         Commands::Logs { id, lines } => cmd_logs(id, lines),
         Commands::Run {
             id,
@@ -497,6 +619,15 @@ fn print_project(p: &ProjectConfig) {
     }
     if !p.compose_project.trim().is_empty() {
         println!("  compose_project: {}", p.compose_project);
+    }
+    // Only when relevant: a project without an Infisical source or without
+    // stored secrets keeps the shorter display.
+    if p.infisical.is_configured() {
+        println!("  infisical:   {}", infisical_source_summary(&p.infisical));
+    }
+    let secret_count = secrets::env_for_project(&p.id).len();
+    if secret_count > 0 {
+        println!("  secrets:     {secret_count}");
     }
     if !p.branches.is_empty() {
         println!("  extra branches:");
@@ -886,6 +1017,15 @@ fn cmd_remove(id: String, yes: bool) -> Result<()> {
     }
 
     config::save_config(&cfg)?;
+    // The stored deploy secrets go with the project. Best-effort: the config
+    // is already saved, so a failed cleanup is a warning, not a failed
+    // removal.
+    if let Err(error) = crate::secrets::update(|store| {
+        store.remove_project(&id);
+        Ok(())
+    }) {
+        eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
+    }
     println!("removed project: {} ({})", p.name, p.id);
     Ok(())
 }
@@ -1323,6 +1463,389 @@ fn cmd_cloudflare(
     Ok(())
 }
 
+// ---- deploy secrets (webhookr secrets ...) ----
+
+/// Dispatch the `secrets` subcommands.
+async fn cmd_secrets(action: SecretsAction) -> Result<()> {
+    match action {
+        SecretsAction::List { id } => cmd_secrets_list(id),
+        SecretsAction::Set { id, key, value } => cmd_secrets_set(id, key, value),
+        SecretsAction::Get { id, key } => cmd_secrets_get(id, key),
+        SecretsAction::Unset { id, key } => cmd_secrets_unset(id, key),
+        SecretsAction::Import { id } => cmd_secrets_import(id).await,
+        SecretsAction::Source {
+            id,
+            connection,
+            project_id,
+            environment,
+            path,
+            recursive,
+            sync_on_deploy,
+            clear,
+        } => cmd_secrets_source(
+            id,
+            connection,
+            project_id,
+            environment,
+            path,
+            recursive,
+            sync_on_deploy,
+            clear,
+        ),
+    }
+}
+
+/// Refuse secret operations against a project id that is not configured, so a
+/// typo cannot quietly create store entries nothing will ever inject.
+fn require_project(id: &str) -> Result<()> {
+    if config::load_config()?.get(id).is_none() {
+        bail!("unknown project id: {id}");
+    }
+    Ok(())
+}
+
+/// Read the whole of stdin and strip one trailing newline — the piped form of
+/// `secrets set` and `infisical add --client-secret`.
+fn read_stdin_value() -> Result<String> {
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .context("could not read the value from stdin")?;
+    Ok(strip_one_trailing_newline(&buf))
+}
+
+/// Drop exactly one terminator: `\r\n` when that is the ending, else a bare
+/// `\n`. Anything else (extra blank lines, surrounding whitespace) is kept as
+/// part of the value.
+fn strip_one_trailing_newline(value: &str) -> String {
+    if let Some(stripped) = value.strip_suffix("\r\n") {
+        return stripped.to_string();
+    }
+    if let Some(stripped) = value.strip_suffix('\n') {
+        return stripped.to_string();
+    }
+    value.to_string()
+}
+
+/// Parse a `<bool>` flag value written out as true or false.
+fn parse_bool_flag(flag: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => bail!("{flag} takes true or false, not \"{other}\""),
+    }
+}
+
+/// One-line summary of a project's Infisical import source; `none` when no
+/// source is configured.
+fn infisical_source_summary(source: &config::InfisicalSource) -> String {
+    if !source.is_configured() {
+        return "none".to_string();
+    }
+    format!(
+        "connection {} project {} environment {} path {} recursive {} sync_on_deploy {}",
+        source.connection_id,
+        source.project_id,
+        source.environment,
+        source.secret_path,
+        source.recursive,
+        source.sync_on_deploy,
+    )
+}
+
+/// Label for the SOURCE column; the same spelling the store file uses.
+fn secret_source_label(source: SecretSource) -> &'static str {
+    match source {
+        SecretSource::Manual => "manual",
+        SecretSource::Infisical => "infisical",
+    }
+}
+
+fn cmd_secrets_list(id: String) -> Result<()> {
+    let cfg = config::load_config()?;
+    let project = cfg.get(&id).context(format!("unknown project id: {id}"))?;
+    let store = secrets::load()?;
+    let stored = store.project(&id);
+
+    println!("{:<30} {:<10} UPDATED", "KEY", "SOURCE");
+    match stored {
+        Some(stored) if !stored.entries.is_empty() => {
+            for (key, entry) in &stored.entries {
+                println!(
+                    "{:<30} {:<10} {}",
+                    key,
+                    secret_source_label(entry.source),
+                    entry.updated_at
+                );
+            }
+        }
+        _ => println!("(no secrets stored)"),
+    }
+    println!();
+    println!("source: {}", infisical_source_summary(&project.infisical));
+    if let Some(import) = stored.and_then(|stored| stored.last_import.as_ref()) {
+        println!();
+        print_last_import(import);
+    }
+    Ok(())
+}
+
+/// The stored summary of the last import attempt: when it ran, what it did,
+/// why keys were skipped, and the fetch error when it never got that far.
+fn print_last_import(import: &ImportInfo) {
+    println!("last import:");
+    println!("  at:       {}", import.at);
+    println!("  imported: {}", import.imported);
+    println!("  removed:  {}", import.removed);
+    if !import.skipped.is_empty() {
+        println!("  skipped:  {}", import.skipped.len());
+        for reason in &import.skipped {
+            println!("    {reason}");
+        }
+    }
+    if let Some(error) = &import.error {
+        println!("  error:    {error}");
+    }
+}
+
+fn cmd_secrets_set(id: String, key: String, value: Option<String>) -> Result<()> {
+    require_project(&id)?;
+    let value = match value {
+        Some(value) => value,
+        None => read_stdin_value()?,
+    };
+    secrets::update(|store| store.set(&id, &key, &value, SecretSource::Manual))?;
+    println!("set {key}");
+    Ok(())
+}
+
+fn cmd_secrets_get(id: String, key: String) -> Result<()> {
+    require_project(&id)?;
+    let store = secrets::load()?;
+    let entry = store
+        .project(&id)
+        .and_then(|stored| stored.entries.get(&key))
+        .with_context(|| format!("no secret '{key}' for {id}"))?;
+    println!("{}", entry.value);
+    Ok(())
+}
+
+fn cmd_secrets_unset(id: String, key: String) -> Result<()> {
+    require_project(&id)?;
+    let removed = secrets::update(|store| Ok(store.unset(&id, &key)))?;
+    if removed {
+        println!("unset {key}");
+    } else {
+        println!("no secret '{key}' for {id}");
+    }
+    Ok(())
+}
+
+/// Run the Infisical import now and report what it did — counts and the
+/// skipped list only; values are never printed.
+async fn cmd_secrets_import(id: String) -> Result<()> {
+    let info = infisical::import_project(&id).await?;
+    println!("imported {}, removed {}", info.imported, info.removed);
+    if !info.skipped.is_empty() {
+        println!("skipped {}:", info.skipped.len());
+        for reason in &info.skipped {
+            println!("  {reason}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_secrets_source(
+    id: String,
+    connection: Option<String>,
+    project_id: Option<String>,
+    environment: Option<String>,
+    path: Option<String>,
+    recursive: Option<String>,
+    sync_on_deploy: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    config::update_config(|cfg| {
+        let p = cfg
+            .get_mut(&id)
+            .context(format!("unknown project id: {id}"))?;
+        apply_source_flags(
+            &mut p.infisical,
+            connection,
+            project_id,
+            environment,
+            path,
+            recursive,
+            sync_on_deploy,
+            clear,
+        )?;
+        p.validate()
+    })?;
+
+    let cfg = config::load_config()?;
+    let p = cfg.get(&id).expect("project exists");
+    println!(
+        "source for {id}: {}",
+        infisical_source_summary(&p.infisical)
+    );
+    Ok(())
+}
+
+/// Apply `secrets source` flags onto a project's current source: flags given
+/// win, the rest carry over, and `--clear` resets to the unconfigured
+/// default. Pure so it can be unit tested; validation of the whole project
+/// happens in the caller.
+#[allow(clippy::too_many_arguments)]
+fn apply_source_flags(
+    source: &mut config::InfisicalSource,
+    connection: Option<String>,
+    project_id: Option<String>,
+    environment: Option<String>,
+    path: Option<String>,
+    recursive: Option<String>,
+    sync_on_deploy: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    if clear {
+        *source = config::InfisicalSource::default();
+        return Ok(());
+    }
+    if let Some(v) = connection {
+        source.connection_id = v.trim().to_string();
+    }
+    if let Some(v) = project_id {
+        source.project_id = v.trim().to_string();
+    }
+    if let Some(v) = environment {
+        source.environment = v.trim().to_string();
+    }
+    if let Some(v) = path {
+        source.secret_path = v.trim().to_string();
+    }
+    if let Some(v) = recursive {
+        source.recursive = parse_bool_flag("--recursive", &v)?;
+    }
+    if let Some(v) = sync_on_deploy {
+        source.sync_on_deploy = parse_bool_flag("--sync-on-deploy", &v)?;
+    }
+    Ok(())
+}
+
+// ---- Infisical connections (webhookr infisical ...) ----
+
+/// Dispatch the `infisical` subcommands.
+async fn cmd_infisical(action: InfisicalAction) -> Result<()> {
+    match action {
+        InfisicalAction::List => cmd_infisical_list(),
+        InfisicalAction::Add {
+            id,
+            client_id,
+            client_secret,
+            site_url,
+            organization,
+            label,
+        } => cmd_infisical_add(id, client_id, client_secret, site_url, organization, label),
+        InfisicalAction::Remove { id } => cmd_infisical_remove(id),
+        InfisicalAction::Test { id } => cmd_infisical_test(id).await,
+    }
+}
+
+/// Connections with the projects pointing at them. The client secret is
+/// never part of this output.
+fn cmd_infisical_list() -> Result<()> {
+    let cfg = config::load_config()?;
+    if cfg.infisical_connections.is_empty() {
+        println!("no Infisical connections configured");
+        return Ok(());
+    }
+    println!(
+        "{:<16} {:<20} {:<34} {:<24} USED BY",
+        "ID", "LABEL", "SITE", "CLIENT ID"
+    );
+    for connection in &cfg.infisical_connections {
+        let users = cfg.projects_using_infisical(&connection.id).join(", ");
+        println!(
+            "{:<16} {:<20} {:<34} {:<24} {}",
+            connection.id,
+            display_or_dash(&connection.label),
+            connection.site_url,
+            connection.client_id,
+            display_or_dash(&users)
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_infisical_add(
+    id: String,
+    client_id: String,
+    client_secret: Option<String>,
+    site_url: Option<String>,
+    organization: Option<String>,
+    label: Option<String>,
+) -> Result<()> {
+    // Piped in (`echo '<secret>' | webhookr infisical add ...`) or typed
+    // against an explicit EOF; a command line would be visible to `ps`.
+    let client_secret = match client_secret {
+        Some(secret) => secret,
+        None => read_stdin_value()?,
+    };
+    let connection = config::InfisicalConnection {
+        id,
+        label: label.unwrap_or_default(),
+        site_url: site_url.unwrap_or_else(|| "https://app.infisical.com".to_string()),
+        client_id,
+        client_secret,
+        organization_slug: organization.unwrap_or_default(),
+    };
+    connection.validate()?;
+
+    config::update_config(|cfg| {
+        cfg.upsert_infisical_connection(connection.clone());
+        Ok(())
+    })?;
+    println!(
+        "stored connection: {} ({})",
+        connection.id, connection.site_url
+    );
+    Ok(())
+}
+
+fn cmd_infisical_remove(id: String) -> Result<()> {
+    let mut cfg = config::load_config()?;
+    let users = cfg.projects_using_infisical(&id);
+    if !users.is_empty() {
+        bail!(
+            "connection '{}' is still used by: {}; point those projects at another connection \
+             or clear their source first",
+            id,
+            users.join(", ")
+        );
+    }
+    if cfg.remove_infisical_connection(&id).is_none() {
+        bail!("unknown Infisical connection: {id}");
+    }
+    config::save_config(&cfg)?;
+    println!("removed connection: {id}");
+    Ok(())
+}
+
+/// Check a connection by authenticating with it: prints `ok` on success and
+/// fails with the (secret-free) error otherwise.
+async fn cmd_infisical_test(id: String) -> Result<()> {
+    let connection = {
+        let cfg = config::load_config()?;
+        cfg.infisical_connection(&id)
+            .with_context(|| format!("unknown Infisical connection: {id}"))?
+            .clone()
+    };
+    infisical::test_connection(&connection).await?;
+    println!("ok");
+    Ok(())
+}
+
 use crate::config::webhook_url;
 
 #[cfg(test)]
@@ -1366,5 +1889,305 @@ mod tests {
         );
         let err = resolve_target(&p, Some("nope")).unwrap_err().to_string();
         assert!(err.contains("develop, sandbox"), "{err}");
+    }
+
+    /// Parse args into the top-level command, panicking on a clap error.
+    fn parse(args: &[&str]) -> Commands {
+        let cli = Cli::try_parse_from(args.iter().copied())
+            .unwrap_or_else(|error| panic!("parsing {args:?} failed: {error}"));
+        let Some(command) = cli.command else {
+            panic!("expected a subcommand in {args:?}")
+        };
+        command
+    }
+
+    fn secrets_action(args: &[&str]) -> SecretsAction {
+        let Commands::Secrets { action } = parse(args) else {
+            panic!("expected a secrets subcommand in {args:?}")
+        };
+        action
+    }
+
+    fn infisical_action(args: &[&str]) -> InfisicalAction {
+        let Commands::Infisical { action } = parse(args) else {
+            panic!("expected an infisical subcommand in {args:?}")
+        };
+        action
+    }
+
+    #[test]
+    fn clap_parses_the_secrets_subcommands() {
+        let SecretsAction::List { id } =
+            secrets_action(&["webhookr", "secrets", "list", "--id", "app"])
+        else {
+            panic!("expected list")
+        };
+        assert_eq!(id, "app");
+
+        let SecretsAction::Set { key, value, .. } = secrets_action(&[
+            "webhookr",
+            "secrets",
+            "set",
+            "--id",
+            "app",
+            "SMTP_KEY",
+            "smtp-password",
+        ]) else {
+            panic!("expected set")
+        };
+        assert_eq!(key, "SMTP_KEY");
+        assert_eq!(value.as_deref(), Some("smtp-password"));
+
+        let SecretsAction::Set { value, .. } =
+            secrets_action(&["webhookr", "secrets", "set", "--id", "app", "SMTP_KEY"])
+        else {
+            panic!("expected set")
+        };
+        assert_eq!(value, None, "no VALUE reads the value from stdin");
+
+        let SecretsAction::Get { key, .. } =
+            secrets_action(&["webhookr", "secrets", "get", "--id", "app", "SMTP_KEY"])
+        else {
+            panic!("expected get")
+        };
+        assert_eq!(key, "SMTP_KEY");
+
+        let SecretsAction::Unset { key, .. } =
+            secrets_action(&["webhookr", "secrets", "unset", "--id", "app", "SMTP_KEY"])
+        else {
+            panic!("expected unset")
+        };
+        assert_eq!(key, "SMTP_KEY");
+
+        let SecretsAction::Import { id } =
+            secrets_action(&["webhookr", "secrets", "import", "--id", "app"])
+        else {
+            panic!("expected import")
+        };
+        assert_eq!(id, "app");
+
+        let SecretsAction::Source {
+            id,
+            connection,
+            project_id,
+            environment,
+            path,
+            recursive,
+            sync_on_deploy,
+            clear,
+        } = secrets_action(&[
+            "webhookr",
+            "secrets",
+            "source",
+            "--id",
+            "app",
+            "--connection",
+            "cloud",
+            "--project-id",
+            "ip",
+            "--environment",
+            "prod",
+            "--path",
+            "/db",
+            "--recursive",
+            "true",
+            "--sync-on-deploy",
+            "false",
+        ])
+        else {
+            panic!("expected source")
+        };
+        assert_eq!(id, "app");
+        assert_eq!(connection.as_deref(), Some("cloud"));
+        assert_eq!(project_id.as_deref(), Some("ip"));
+        assert_eq!(environment.as_deref(), Some("prod"));
+        assert_eq!(path.as_deref(), Some("/db"));
+        assert_eq!(recursive.as_deref(), Some("true"));
+        assert_eq!(sync_on_deploy.as_deref(), Some("false"));
+        assert!(!clear);
+
+        let SecretsAction::Source { clear, .. } =
+            secrets_action(&["webhookr", "secrets", "source", "--id", "app", "--clear"])
+        else {
+            panic!("expected source")
+        };
+        assert!(clear);
+    }
+
+    #[test]
+    fn clap_parses_the_infisical_subcommands() {
+        let InfisicalAction::List = infisical_action(&["webhookr", "infisical", "list"]) else {
+            panic!("expected list")
+        };
+
+        let InfisicalAction::Add {
+            id,
+            client_id,
+            client_secret,
+            site_url,
+            organization,
+            label,
+        } = infisical_action(&[
+            "webhookr",
+            "infisical",
+            "add",
+            "--id",
+            "cloud",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "cs",
+            "--site-url",
+            "https://eu.infisical.com",
+            "--organization",
+            "acme",
+            "--label",
+            "Cloud",
+        ])
+        else {
+            panic!("expected add")
+        };
+        assert_eq!(id, "cloud");
+        assert_eq!(client_id, "cid");
+        assert_eq!(client_secret.as_deref(), Some("cs"));
+        assert_eq!(site_url.as_deref(), Some("https://eu.infisical.com"));
+        assert_eq!(organization.as_deref(), Some("acme"));
+        assert_eq!(label.as_deref(), Some("Cloud"));
+
+        // Omitting --client-secret means "read it from stdin", and the site
+        // URL falls back to the documented default.
+        let InfisicalAction::Add {
+            client_secret,
+            site_url,
+            ..
+        } = infisical_action(&[
+            "webhookr",
+            "infisical",
+            "add",
+            "--id",
+            "cloud",
+            "--client-id",
+            "cid",
+        ])
+        else {
+            panic!("expected add")
+        };
+        assert_eq!(client_secret, None);
+        assert_eq!(site_url.as_deref(), None);
+
+        let InfisicalAction::Remove { id } =
+            infisical_action(&["webhookr", "infisical", "remove", "--id", "cloud"])
+        else {
+            panic!("expected remove")
+        };
+        assert_eq!(id, "cloud");
+
+        let InfisicalAction::Test { id } =
+            infisical_action(&["webhookr", "infisical", "test", "--id", "cloud"])
+        else {
+            panic!("expected test")
+        };
+        assert_eq!(id, "cloud");
+    }
+
+    #[test]
+    fn stdin_value_strips_exactly_one_trailing_newline() {
+        assert_eq!(strip_one_trailing_newline("secret\n"), "secret");
+        assert_eq!(strip_one_trailing_newline("secret\r\n"), "secret");
+        assert_eq!(strip_one_trailing_newline("secret"), "secret");
+        // Exactly one: further newlines are part of the value.
+        assert_eq!(strip_one_trailing_newline("secret\n\n"), "secret\n");
+        assert_eq!(strip_one_trailing_newline("secret\r\n\r\n"), "secret\r\n");
+        // A bare \r is not a terminator.
+        assert_eq!(strip_one_trailing_newline("secret\r"), "secret\r");
+        // Interior newlines survive.
+        assert_eq!(strip_one_trailing_newline("a\nb\n"), "a\nb");
+        assert_eq!(strip_one_trailing_newline(""), "");
+        assert_eq!(strip_one_trailing_newline("\n"), "");
+        assert_eq!(strip_one_trailing_newline("\r\n"), "");
+    }
+
+    #[test]
+    fn source_flags_update_only_the_given_fields() {
+        let mut source = config::InfisicalSource::default();
+        apply_source_flags(
+            &mut source,
+            Some("cloud".into()),
+            Some("ip".into()),
+            Some("prod".into()),
+            Some("/db".into()),
+            Some("true".into()),
+            Some("false".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(source.connection_id, "cloud");
+        assert_eq!(source.project_id, "ip");
+        assert_eq!(source.environment, "prod");
+        assert_eq!(source.secret_path, "/db");
+        assert!(source.recursive);
+        assert!(!source.sync_on_deploy);
+
+        // Unset flags carry the stored values over.
+        apply_source_flags(
+            &mut source,
+            None,
+            None,
+            None,
+            Some("/".into()),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(source.connection_id, "cloud");
+        assert_eq!(source.secret_path, "/");
+
+        // --clear resets to the unconfigured default.
+        apply_source_flags(&mut source, None, None, None, None, None, None, true).unwrap();
+        assert_eq!(source, config::InfisicalSource::default());
+
+        // A <bool> value is checked, not just truthy.
+        assert!(apply_source_flags(
+            &mut source,
+            None,
+            None,
+            None,
+            None,
+            Some("yes".into()),
+            None,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn source_with_a_connection_but_no_environment_is_rejected() {
+        let mut p = ProjectConfig::new(
+            "app".into(),
+            "App".into(),
+            "/tmp/app".into(),
+            "main".into(),
+            "true".into(),
+            "s".into(),
+            "github".into(),
+        );
+        // validate() skips the checkout-exists check while a repository is
+        // named, so this stays a pure test.
+        p.repository = "https://github.com/example/app".into();
+        apply_source_flags(
+            &mut p.infisical,
+            Some("cloud".into()),
+            Some("ip".into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(p.infisical.is_configured());
+        let err = p.validate().unwrap_err().to_string();
+        assert!(err.contains("environment"), "{err}");
     }
 }

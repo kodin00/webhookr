@@ -1,5 +1,6 @@
 //! Server settings and Cloudflare Tunnel provisioning.
 
+use anyhow::Result;
 use axum::{
     extract::Path,
     http::StatusCode,
@@ -278,6 +279,8 @@ fn settings_body(
             }
         }
 
+        (infisical_card(cfg))
+
         (version_card(checked))
 
         section class="card" {
@@ -286,6 +289,253 @@ fn settings_body(
             (views::code_field("State", &config::state_dir().display().to_string()))
             (views::code_field("Logs", &config::log_dir().display().to_string()))
         }
+    }
+}
+
+// ----- Infisical connections ---------------------------------------------
+
+/// The Infisical card: stored machine identities, the add/update form, and
+/// the Test button. Follows the GitHub accounts card above — same listing,
+/// same stored-secret rule, same htmx test fragment.
+fn infisical_card(cfg: &config::AppConfig) -> Markup {
+    html! {
+        section class="card" {
+            h2 { "Infisical" }
+            p class="hint" {
+                "Machine identities (Universal Auth) that projects import deploy \
+                 secrets from. The client secret is stored and never shown — \
+                 not even masked."
+            }
+            @for conn in &cfg.infisical_connections {
+                div class="key-entry" {
+                    (views::field(
+                        "Label",
+                        if conn.label.trim().is_empty() { "—" } else { conn.label.as_str() },
+                    ))
+                    (views::field("Id", &conn.id))
+                    (views::code_field("Site", &conn.site_url))
+                    (views::code_field("Client id", &conn.client_id))
+                    @if !conn.organization_slug.trim().is_empty() {
+                        (views::field("Organization", &conn.organization_slug))
+                    }
+                    (views::field("Used by", &used_by_projects(cfg, &conn.id)))
+                    p {
+                        button type="button" class="button"
+                               hx-post=(format!("/settings/infisical/{}/test", conn.id))
+                               hx-target=(format!("#infisical-test-{}", conn.id)) {
+                            "Test"
+                        }
+                        span id=(format!("infisical-test-{}", conn.id)) {}
+                        form method="post"
+                             action=(format!("/settings/infisical/{}/delete", conn.id)) {
+                            button type="submit" class="button"
+                                   hx-confirm="Delete this Infisical connection?" {
+                                "Delete"
+                            }
+                        }
+                    }
+                }
+            }
+            @if cfg.infisical_connections.is_empty() {
+                p class="muted" { "No Infisical connections stored yet." }
+            }
+            form method="post" action="/settings/infisical/add" class="form" {
+                fieldset {
+                    legend { "Add or update a connection" }
+                    label {
+                        span { "Id" }
+                        input type="text" name="id" required placeholder="cloud";
+                        span class="hint" {
+                            "Lowercase letters, digits and '-', 1–64 characters. \
+                             Submitting an existing id updates that connection."
+                        }
+                    }
+                    label {
+                        span { "Label" span class="optional" { "optional" } }
+                        input type="text" name="label" placeholder="Production Infisical";
+                    }
+                    label {
+                        span { "Site URL" }
+                        input type="text" name="site_url"
+                              value=(config::default_infisical_site())
+                              placeholder="https://app.infisical.com";
+                        span class="hint" {
+                            "The EU cloud is https://eu.infisical.com; a self-hosted \
+                             instance uses its own URL."
+                        }
+                    }
+                    label {
+                        span { "Client id" }
+                        input type="text" name="client_id" required autocomplete="off"
+                              placeholder="Universal Auth client id";
+                    }
+                    label {
+                        span { "Client secret" }
+                        input type="password" name="client_secret" autocomplete="off"
+                              placeholder="uc_cst_…";
+                        span class="hint" {
+                            "Blank on an update keeps that connection's stored secret. \
+                             Once saved it is never shown again."
+                        }
+                    }
+                    label {
+                        span { "Organization slug" span class="optional" { "optional" } }
+                        input type="text" name="organization_slug" placeholder="acme";
+                        span class="hint" {
+                            "Sent on login only when the identity belongs to a \
+                             sub-organization."
+                        }
+                    }
+                }
+                div class="form-actions" {
+                    button type="submit" class="button primary" { "Save connection" }
+                }
+            }
+        }
+    }
+}
+
+/// Which projects import through a connection, for the card's "used by" line.
+fn used_by_projects(cfg: &config::AppConfig, id: &str) -> String {
+    let users = cfg.projects_using_infisical(id);
+    if users.is_empty() {
+        "no projects".to_string()
+    } else {
+        users.join(", ")
+    }
+}
+
+#[derive(Deserialize)]
+pub struct InfisicalForm {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub site_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub organization_slug: String,
+}
+
+/// The connection to store for a submitted form.
+///
+/// `stored_secret` is the client secret of the connection with this id, when
+/// one exists. The client secret follows the house secret rule (see the
+/// Telegram bot token): the form never round-trips it through the browser, so
+/// a blank field keeps what is stored — and a blank field with nothing stored
+/// is refused, because a connection cannot log in without one. An empty site
+/// URL is the model's default, not a validation failure.
+fn connection_from_form(
+    form: &InfisicalForm,
+    stored_secret: Option<&str>,
+) -> Result<config::InfisicalConnection> {
+    let client_secret = match form.client_secret.trim() {
+        "" => stored_secret
+            .filter(|secret| !secret.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "a client secret is required — a blank field keeps the stored \
+                     one only when updating an existing connection"
+                )
+            })?
+            .to_string(),
+        submitted => submitted.to_string(),
+    };
+    let connection = config::InfisicalConnection {
+        id: form.id.trim().to_string(),
+        label: form.label.trim().to_string(),
+        site_url: {
+            let site = form.site_url.trim();
+            if site.is_empty() {
+                config::default_infisical_site()
+            } else {
+                site.to_string()
+            }
+        },
+        client_id: form.client_id.trim().to_string(),
+        client_secret,
+        organization_slug: form.organization_slug.trim().to_string(),
+    };
+    connection.validate()?;
+    Ok(connection)
+}
+
+/// Upsert a connection from the card's form.
+pub async fn infisical_add(Form(form): Form<InfisicalForm>) -> Result<Response, WebError> {
+    let outcome = config::update_config(|cfg| {
+        let stored = cfg.infisical_connection(form.id.trim());
+        let connection = connection_from_form(&form, stored.map(|c| c.client_secret.as_str()))?;
+        cfg.upsert_infisical_connection(connection);
+        Ok(())
+    });
+
+    match outcome {
+        Ok(()) => Ok(Redirect::to("/settings").into_response()),
+        Err(error) => {
+            let cfg = config::load_config()?;
+            Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                views::page(
+                    "Settings",
+                    settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
+                ),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Remove a connection. Refused while any project's Infisical source still
+/// names it, so no project is left pointing at a connection that does not
+/// exist — the same rule the CLI's `infisical remove` applies.
+pub async fn infisical_delete(Path(id): Path<String>) -> Result<Response, WebError> {
+    let outcome = config::update_config(|cfg| {
+        let using = cfg.projects_using_infisical(&id);
+        if !using.is_empty() {
+            anyhow::bail!(
+                "the connection '{}' is still the Infisical source of {} — \
+                 clear those projects' source first",
+                id,
+                using.join(", ")
+            );
+        }
+        if cfg.remove_infisical_connection(&id).is_none() {
+            anyhow::bail!("unknown connection '{id}'");
+        }
+        Ok(())
+    });
+
+    match outcome {
+        Ok(()) => Ok(Redirect::to("/settings").into_response()),
+        Err(error) => {
+            let cfg = config::load_config()?;
+            Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                views::page(
+                    "Settings",
+                    settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
+                ),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Check a connection by authenticating with it. Returns a small fragment
+/// swapped into the card by the Test button. Infisical errors never quote
+/// credentials, so the fragment cannot leak the client secret either.
+pub async fn infisical_test(Path(id): Path<String>) -> Result<Markup, WebError> {
+    let cfg = config::load_config()?;
+    let Some(connection) = cfg.infisical_connection(&id) else {
+        return Ok(html! { span class="warn-inline" { "connection not found" } });
+    };
+
+    match crate::infisical::test_connection(connection).await {
+        Ok(()) => Ok(html! { span class="hint good" { "✓ login ok" } }),
+        Err(error) => Ok(html! { span class="warn-inline" { (format!("{error:#}")) } }),
     }
 }
 
@@ -717,5 +967,196 @@ mod tests {
         assert!(!disabled.enabled);
         assert_eq!(disabled.bot_token, "111:OLD");
         assert_eq!(disabled.chat_id, "-100123");
+    }
+
+    fn infisical_form(id: &str, client_secret: &str) -> super::InfisicalForm {
+        super::InfisicalForm {
+            id: id.into(),
+            label: String::new(),
+            site_url: String::new(),
+            client_id: " cid ".into(),
+            client_secret: client_secret.into(),
+            organization_slug: " acme ".into(),
+        }
+    }
+
+    #[test]
+    fn a_blank_client_secret_keeps_the_stored_one() {
+        // Blank on an update: the stored secret survives and the blank site
+        // URL falls back to the default.
+        let kept =
+            super::connection_from_form(&infisical_form("cloud", ""), Some("uc_stored")).unwrap();
+        assert_eq!(kept.client_secret, "uc_stored");
+        assert_eq!(kept.site_url, "https://app.infisical.com");
+        assert_eq!(kept.client_id, "cid", "fields are trimmed");
+        assert_eq!(kept.organization_slug, "acme");
+
+        // A submitted secret replaces it, trimmed.
+        let replaced =
+            super::connection_from_form(&infisical_form("cloud", "  uc_new  "), Some("uc_old"))
+                .unwrap();
+        assert_eq!(replaced.client_secret, "uc_new");
+
+        // Blank with nothing stored — a brand-new id — is refused: a
+        // connection cannot log in without a secret.
+        assert!(super::connection_from_form(&infisical_form("cloud", ""), None).is_err());
+        // Blank with a connection whose stored secret is empty too.
+        assert!(super::connection_from_form(&infisical_form("cloud", ""), Some("")).is_err());
+    }
+
+    /// The card renders everything but the secret. Config dir redirected, the
+    /// way every test that touches `config::load_config` isolates itself.
+    #[tokio::test]
+    // The std guard spans the test's awaits on purpose: it must cover the
+    // whole WEBHOOKR_CONFIG_DIR set/unset window, and nothing on this thread
+    // ever re-locks it, so the await points are safe.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_connection_is_listed_without_its_client_secret() {
+        let _config_dir = crate::util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct UnsetConfigDir;
+        impl Drop for UnsetConfigDir {
+            fn drop(&mut self) {
+                std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+                std::env::remove_var("WEBHOOKR_CONFIG");
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "webhookr-web-settings-{}",
+            crate::util::new_run_id()
+        ));
+        std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+        std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+        let _unset = UnsetConfigDir;
+
+        let mut cfg = config::AppConfig::default();
+        cfg.upsert_infisical_connection(config::InfisicalConnection {
+            id: "cloud".into(),
+            label: "Cloud".into(),
+            site_url: "https://app.infisical.com".into(),
+            client_id: "uc_client".into(),
+            client_secret: "uc_secret_zqx77".into(),
+            organization_slug: String::new(),
+        });
+        let mut project = config::ProjectConfig::new(
+            "webshop".into(),
+            "Webshop".into(),
+            "/tmp".into(),
+            "main".into(),
+            "true".into(),
+            "secret".into(),
+            "github".into(),
+        );
+        project.infisical.connection_id = "cloud".into();
+        cfg.projects.push(project);
+        config::save_config(&cfg).unwrap();
+
+        // The handler is what actually renders the page.
+        let response = super::index().await.unwrap();
+        let rendered = response.0;
+        assert!(rendered.contains("uc_client"), "client id is shown");
+        assert!(
+            rendered.contains("webshop"),
+            "the card names the projects using the connection"
+        );
+        assert!(
+            !rendered.contains("uc_secret_zqx77"),
+            "the client secret must never be rendered"
+        );
+        assert!(
+            !rendered.contains("uc_secret"),
+            "not even a masked prefix of it"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Deleting a connection in use is refused with the projects listed and
+    /// nothing removed; once the source is cleared the delete goes through.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn deleting_an_in_use_connection_is_refused() {
+        use axum::http::StatusCode;
+
+        let _config_dir = crate::util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct UnsetConfigDir;
+        impl Drop for UnsetConfigDir {
+            fn drop(&mut self) {
+                std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+                std::env::remove_var("WEBHOOKR_CONFIG");
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("webhookr-web-infdel-{}", crate::util::new_run_id()));
+        std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+        std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+        let _unset = UnsetConfigDir;
+
+        let mut app = config::AppConfig::default();
+        app.upsert_infisical_connection(config::InfisicalConnection {
+            id: "cloud".into(),
+            label: String::new(),
+            site_url: "https://app.infisical.com".into(),
+            client_id: "cid".into(),
+            client_secret: "uc_secret".into(),
+            organization_slug: String::new(),
+        });
+        let mut project = config::ProjectConfig::new(
+            "site".into(),
+            "Site".into(),
+            "/tmp".into(),
+            "main".into(),
+            "true".into(),
+            "secret".into(),
+            "github".into(),
+        );
+        project.infisical.connection_id = "cloud".into();
+        project.infisical.project_id = "ip".into();
+        project.infisical.environment = "prod".into();
+        app.projects.push(project);
+        config::save_config(&app).unwrap();
+
+        let response = super::infisical_delete(axum::extract::Path("cloud".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("still the Infisical source of site"),
+            "the refusal names the project: {text}"
+        );
+        assert!(
+            config::load_config()
+                .unwrap()
+                .infisical_connection("cloud")
+                .is_some(),
+            "the connection survives the refusal"
+        );
+
+        // Clear the project's source and the delete goes through.
+        config::update_config(|cfg| {
+            cfg.get_mut("site").unwrap().infisical = config::InfisicalSource::default();
+            Ok(())
+        })
+        .unwrap();
+        let response = super::infisical_delete(axum::extract::Path("cloud".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert!(
+            config::load_config()
+                .unwrap()
+                .infisical_connection("cloud")
+                .is_none(),
+            "an unused connection is removed"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -71,10 +71,23 @@ pub async fn detail(
     Path(id): Path<String>,
     Query(started): Query<DetailQuery>,
 ) -> Result<Markup, WebError> {
+    detail_body(&id, started.backed_up.is_some(), None).await
+}
+
+/// The whole project page.
+///
+/// Shared with the deploy-secrets routes below, which re-render it with an
+/// error when a form fails validation — the same re-render-with-error pattern
+/// the create/edit forms use, rather than throwing the operator at a bare
+/// error page.
+pub(crate) async fn detail_body(
+    id: &str,
+    backup_started: bool,
+    error: Option<&str>,
+) -> Result<Markup, WebError> {
     // Present only right after the "Back up now" button redirects back, so
     // the operator knows why the list below has not changed yet.
-    let backup_started = started.backed_up.is_some();
-    let (cfg, project) = load_project(&id)?;
+    let (cfg, project) = load_project(id)?;
     let runs: Vec<_> = state::load_runs()
         .into_iter()
         .filter(|r| r.project_id == id)
@@ -137,6 +150,25 @@ pub async fn detail(
     } else {
         "off".to_string()
     };
+    // The project's stored deploy secrets (never their values) and the
+    // connection options for the source form, "none" first.
+    let store = crate::secrets::load()?;
+    let project_secrets = store.project(&project.id);
+    let connection_options: Vec<(String, String)> =
+        std::iter::once((String::new(), "none — no Infisical source".to_string()))
+            .chain(cfg.infisical_connections.iter().map(|c| {
+                let label = if c.label.trim().is_empty() {
+                    c.id.clone()
+                } else {
+                    format!("{} ({})", c.label, c.id)
+                };
+                (c.id.clone(), label)
+            }))
+            .collect();
+    let connection_options: Vec<(&str, &str)> = connection_options
+        .iter()
+        .map(|(value, text)| (value.as_str(), text.as_str()))
+        .collect();
 
     let body = html! {
         section class="page-head" {
@@ -146,6 +178,7 @@ pub async fn detail(
                 a class="button danger" href={ "/projects/" (project.id) "/delete" } { "Delete" }
             }
         }
+        @if let Some(error) = error { (views::alert("error", error)) }
 
         section class="card" {
             h2 { "Deploy" @if !project.branches.is_empty() { " " span class="mono small muted" { (project.branch) } } }
@@ -374,6 +407,165 @@ pub async fn detail(
             form method="post" action={ "/projects/" (project.id) "/secret/rotate" }
                  hx-confirm="Rotate this secret? The old one stops working immediately." {
                 button type="submit" class="button danger small" { "Rotate secret" }
+            }
+        }
+
+        section class="card" {
+            h2 { "Secrets" }
+            p class="hint" {
+                "Deploy secrets: environment values injected into every run of \
+                 this project and its branches. Values are never shown here — \
+                 the run log names them and redacts them everywhere else."
+            }
+            @if let Some(secrets) = project_secrets {
+                @if !secrets.entries.is_empty() {
+                    div class="table-scroll" {
+                        table {
+                            thead { tr {
+                                th { "Key" } th { "Source" } th { "Updated" } th {}
+                            } }
+                            tbody {
+                                @for (key, entry) in &secrets.entries {
+                                    tr {
+                                        td class="mono" { (key) }
+                                        td { (secret_source_badge(entry.source)) }
+                                        td class="mono small" title=(entry.updated_at) {
+                                            (views::jakarta_time(&entry.updated_at))
+                                        }
+                                        td {
+                                            form method="post"
+                                                 action={ "/projects/" (project.id) "/secrets/" (key) "/delete" } {
+                                                button type="submit" class="button small danger"
+                                                       hx-confirm="Delete this secret?" {
+                                                    "Delete"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } @else {
+                    p class="muted" { "No secrets stored yet." }
+                }
+            } @else {
+                p class="muted" { "No secrets stored yet." }
+            }
+
+            form method="post" action={ "/projects/" (project.id) "/secrets" } class="form" {
+                fieldset {
+                    legend { "Set a secret" }
+                    label {
+                        span { "Key" }
+                        input type="text" name="key" class="mono" required
+                              placeholder="DB_PASSWORD";
+                        span class="hint" {
+                            "Environment-variable style: letters, digits and '_' \
+                             starting with a letter or '_'. WEBHOOKR_* is reserved."
+                        }
+                    }
+                    label {
+                        span { "Value" }
+                        textarea name="value" rows="3" required {}
+                        span class="hint" {
+                            "Stored as typed and never shown again — set it again to change it."
+                        }
+                    }
+                }
+                div class="form-actions" {
+                    button type="submit" class="button primary" { "Set secret" }
+                }
+            }
+
+            @match project_secrets.and_then(|s| s.last_import.as_ref()) {
+                Some(info) => {
+                    (views::code_field(
+                        "Last import",
+                        &format!(
+                            "{} — imported {}, removed {}",
+                            views::jakarta_time(&info.at),
+                            info.imported,
+                            info.removed
+                        ),
+                    ))
+                    @if !info.skipped.is_empty() {
+                        (views::field("Skipped", &info.skipped.join(", ")))
+                    }
+                    @if let Some(error) = &info.error {
+                        p class="warn-inline" { (error) }
+                    }
+                }
+                None => {}
+            }
+
+            @if project.infisical.is_configured() {
+                div class="actions" {
+                    form method="post" action={ "/projects/" (project.id) "/secrets/import" } {
+                        button type="submit" class="button" { "Import from Infisical" }
+                    }
+                }
+                @if let Some(problem) = cfg.infisical_problem(&project) {
+                    p class="warn-inline" { (problem) }
+                }
+            }
+
+            form method="post" action={ "/projects/" (project.id) "/infisical" } class="form" {
+                fieldset {
+                    legend { "Infisical source" }
+                    span class="hint" {
+                        "Import the project's deploy secrets from Infisical. Every \
+                         branch shares this source; manual values always win over \
+                         imported ones."
+                    }
+                    label {
+                        span { "Connection" }
+                        (views::dropdown(
+                            "connection_id",
+                            &project.infisical.connection_id,
+                            &connection_options,
+                        ))
+                        span class="hint" {
+                            "\"none\" clears the source. Connections are managed \
+                             under Settings → Infisical."
+                        }
+                    }
+                    label {
+                        span { "Infisical project id" span class="optional" { "required when a connection is set" } }
+                        input type="text" name="project_id" class="mono"
+                              value=(project.infisical.project_id);
+                    }
+                    label {
+                        span { "Environment" span class="optional" { "required when a connection is set" } }
+                        input type="text" name="environment" value=(project.infisical.environment)
+                              placeholder="prod";
+                        span class="hint" { "The environment slug inside the Infisical project." }
+                    }
+                    label {
+                        span { "Secret path" }
+                        input type="text" name="secret_path" value=(project.infisical.secret_path)
+                              placeholder="/" required;
+                        span class="hint" { "Folder the secrets are read from; \"/\" is the project root." }
+                    }
+                    (views::checkbox(
+                        "recursive",
+                        project.infisical.recursive,
+                        "Include nested folders",
+                        Some("Reads every folder under the secret path."),
+                    ))
+                    (views::checkbox(
+                        "sync_on_deploy",
+                        project.infisical.sync_on_deploy,
+                        "Import at the start of every deploy",
+                        Some(
+                            "A failed sync is logged and the run continues on the \
+                             last imported values.",
+                        ),
+                    ))
+                }
+                div class="form-actions" {
+                    button type="submit" class="button primary" { "Save source" }
+                }
             }
         }
 
@@ -1271,6 +1463,14 @@ pub async fn delete(Path(id): Path<String>) -> Result<Redirect, WebError> {
             .ok_or_else(|| anyhow::anyhow!("unknown project '{id}'"))?;
         Ok(())
     })?;
+    // The stored deploy secrets go with the project. The config is already
+    // saved, so a failed cleanup is logged, not failed loudly.
+    if let Err(error) = crate::secrets::update(|store| {
+        store.remove_project(&id);
+        Ok(())
+    }) {
+        eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
+    }
     Ok(Redirect::to("/projects"))
 }
 
@@ -1283,6 +1483,159 @@ pub async fn rotate_secret(Path(id): Path<String>) -> Result<Redirect, WebError>
         Ok(())
     })?;
     Ok(Redirect::to(&format!("/projects/{id}")))
+}
+
+// ----- deploy secrets ----------------------------------------------------
+//
+// Named environment values injected into deploys (secrets.json), entirely
+// separate from the webhook `secret` above. Values are stored, never
+// rendered: the card lists keys, sources and timestamps only.
+
+/// The set-secret form. The value is deliberately not trimmed — surrounding
+/// whitespace can be part of a real secret, and the CLI's stdin path does not
+/// trim it either.
+#[derive(Deserialize)]
+pub struct SecretForm {
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// Re-render the project page with an error, at 422 like the create/edit
+/// forms. The submitted value is lost, so the message must say exactly what
+/// was wrong.
+async fn detail_error(id: &str, message: &str) -> Result<Response, WebError> {
+    let page = detail_body(id, false, Some(message)).await?;
+    Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+}
+
+/// Store one deploy secret for the project.
+pub async fn set_secret(
+    Path(id): Path<String>,
+    Form(form): Form<SecretForm>,
+) -> Result<Response, WebError> {
+    let (_, _) = load_project(&id)?;
+    let key = form.key.trim().to_string();
+    if key.is_empty() {
+        return detail_error(&id, "A key name is required.").await;
+    }
+    if form.value.is_empty() {
+        return detail_error(&id, "A value is required.").await;
+    }
+
+    let value = form.value;
+    match crate::secrets::update(|store| {
+        store.set(&id, &key, &value, crate::secrets::SecretSource::Manual)
+    }) {
+        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Err(error) => detail_error(&id, &format!("{error:#}")).await,
+    }
+}
+
+/// Remove one deploy secret. An unknown key is a no-op redirect — idempotent,
+/// like the GitHub-key delete.
+pub async fn delete_secret(Path((id, key)): Path<(String, String)>) -> Result<Response, WebError> {
+    let (_, _) = load_project(&id)?;
+    crate::secrets::update(|store| {
+        store.unset(&id, &key);
+        Ok(())
+    })?;
+    Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+}
+
+/// Import the project's secrets from its Infisical source now.
+///
+/// On failure the attempt is already recorded as the project's last import
+/// (the card shows it with the error); the error is also re-shown at the top
+/// of the page like any other form error, so it cannot scroll past unseen.
+pub async fn import_secrets(Path(id): Path<String>) -> Result<Response, WebError> {
+    let (_, _) = load_project(&id)?;
+    match crate::infisical::import_project(&id).await {
+        Ok(_info) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Err(error) => detail_error(&id, &format!("{error:#}")).await,
+    }
+}
+
+/// The Infisical-source form: which connection imports, from where, and
+/// whether every deploy syncs first. A blank connection is the "none" option:
+/// the source resets to unconfigured.
+#[derive(Deserialize)]
+pub struct InfisicalSourceForm {
+    #[serde(default)]
+    pub connection_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub secret_path: String,
+    #[serde(default)]
+    pub recursive: Option<String>,
+    #[serde(default)]
+    pub sync_on_deploy: Option<String>,
+}
+
+/// Save (or clear) the project's Infisical import source.
+///
+/// `ProjectConfig::validate` is the one authority on what a valid source
+/// looks like — the connection named must exist and, when one is named, the
+/// Infisical project id and environment are required. A blank secret path is
+/// the model's default root, not a path the API would reject.
+pub async fn save_infisical_source(
+    Path(id): Path<String>,
+    Form(form): Form<InfisicalSourceForm>,
+) -> Result<Response, WebError> {
+    let (_, _) = load_project(&id)?;
+    let connection_id = form.connection_id.trim().to_string();
+
+    let outcome = config::update_config(|cfg| {
+        if cfg.get(&id).is_none() {
+            anyhow::bail!("unknown project '{id}'");
+        }
+        let source = if connection_id.is_empty() {
+            config::InfisicalSource::default()
+        } else {
+            if cfg.infisical_connection(&connection_id).is_none() {
+                anyhow::bail!(
+                    "the Infisical connection '{connection_id}' does not exist — \
+                     pick a connection from the list"
+                );
+            }
+            config::InfisicalSource {
+                connection_id: connection_id.clone(),
+                project_id: form.project_id.trim().to_string(),
+                environment: form.environment.trim().to_string(),
+                secret_path: {
+                    let path = form.secret_path.trim();
+                    if path.is_empty() {
+                        config::InfisicalSource::default().secret_path
+                    } else {
+                        path.to_string()
+                    }
+                },
+                recursive: form.recursive.is_some(),
+                sync_on_deploy: form.sync_on_deploy.is_some(),
+            }
+        };
+        let stored = cfg.get_mut(&id).expect("checked above");
+        stored.infisical = source;
+        stored.validate()?;
+        Ok(())
+    });
+
+    match outcome {
+        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Err(error) => detail_error(&id, &format!("{error:#}")).await,
+    }
+}
+
+/// Source pill for a stored key: where the value last came from.
+fn secret_source_badge(source: crate::secrets::SecretSource) -> Markup {
+    let (class, label) = match source {
+        crate::secrets::SecretSource::Manual => ("badge-none", "manual"),
+        crate::secrets::SecretSource::Infisical => ("badge-ok", "infisical"),
+    };
+    html! { span class={ "badge " (class) } { (label) } }
 }
 
 // ----- triggers ----------------------------------------------------------
@@ -1644,5 +1997,295 @@ fn human_size(bytes: u64) -> String {
         format!("{:.1} KiB", size / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        config, delete_secret, detail_body, import_secrets, save_infisical_source, set_secret,
+        InfisicalSourceForm, SecretForm,
+    };
+    use crate::config::{self as config_crate, InfisicalConnection};
+    use axum::http::StatusCode;
+
+    /// Redirect config and state into a fresh temp dir for the test's
+    /// duration. Both env vars are process-wide, so the locks every
+    /// env-redirecting test holds (see `crate::util`) guard the whole
+    /// set/unset window; the guards live in the struct, so the Drop order is
+    /// locks-last, env-unset-in-between.
+    struct TestEnv {
+        root: std::path::PathBuf,
+        _config: std::sync::MutexGuard<'static, ()>,
+        _state: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TestEnv {
+        fn new(tag: &str) -> Self {
+            let _config = crate::util::CONFIG_DIR_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _state = crate::util::STATE_DIR_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir().join(format!(
+                "webhookr-web-projects-{tag}-{}",
+                crate::util::new_run_id()
+            ));
+            std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+            std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+            std::env::set_var("WEBHOOKR_STATE_DIR", root.join("state"));
+            Self {
+                root,
+                _config,
+                _state,
+            }
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+            std::env::remove_var("WEBHOOKR_CONFIG");
+            std::env::remove_var("WEBHOOKR_STATE_DIR");
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A minimal valid project: custom preset on /tmp, no compose, so the
+    /// page's database detection has nothing to probe.
+    fn site_project() -> config_crate::ProjectConfig {
+        config_crate::ProjectConfig::new(
+            "site".into(),
+            "Site".into(),
+            "/tmp".into(),
+            "main".into(),
+            "true".into(),
+            "secret".into(),
+            "github".into(),
+        )
+    }
+
+    fn cloud_connection() -> InfisicalConnection {
+        InfisicalConnection {
+            id: "cloud".into(),
+            label: String::new(),
+            site_url: "https://app.infisical.com".into(),
+            client_id: "cid".into(),
+            client_secret: "uc_secret_zqx77".into(),
+            organization_slug: String::new(),
+        }
+    }
+
+    async fn body_text(response: axum::response::Response) -> String {
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    /// The card lists keys, sources and the import button — and never a
+    /// value, a masked prefix of one, or the connection's client secret.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_secrets_card_lists_keys_but_never_values() {
+        let _env = TestEnv::new("card");
+
+        let mut app = config_crate::AppConfig::default();
+        app.upsert_infisical_connection(cloud_connection());
+        let mut project = site_project();
+        project.infisical.connection_id = "cloud".into();
+        project.infisical.project_id = "ip".into();
+        project.infisical.environment = "prod".into();
+        app.projects.push(project);
+        config::save_config(&app).unwrap();
+
+        crate::secrets::update(|store| {
+            store.set(
+                "site",
+                "DB_PASSWORD",
+                "hunter2",
+                crate::secrets::SecretSource::Manual,
+            )?;
+            store.set(
+                "site",
+                "API_TOKEN",
+                "registry-token-42",
+                crate::secrets::SecretSource::Infisical,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let page = detail_body("site", false, None).await.unwrap().0;
+        assert!(page.contains("DB_PASSWORD"), "keys are listed: {page}");
+        assert!(page.contains("API_TOKEN"));
+        assert!(page.contains("manual"), "the source badge is shown");
+        assert!(page.contains("Import from Infisical"));
+        assert!(
+            !page.contains("hunter2"),
+            "the value must never be rendered: {page}"
+        );
+        assert!(
+            !page.contains("registry-token-42"),
+            "the imported value must never be rendered"
+        );
+        assert!(
+            !page.contains("registry"),
+            "not even a masked prefix of a value"
+        );
+        assert!(
+            !page.contains("uc_secret_zqx77"),
+            "nor the connection's client secret"
+        );
+    }
+
+    /// Set stores (trimmed key, verbatim value), the page shows the key but
+    /// never the value, an invalid key is refused with its reason, and
+    /// unset removes again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn set_and_unset_a_secret_through_the_routes() {
+        let _env = TestEnv::new("set");
+
+        let mut app = config_crate::AppConfig::default();
+        app.projects.push(site_project());
+        config::save_config(&app).unwrap();
+
+        let response = set_secret(
+            axum::extract::Path("site".to_string()),
+            axum::Form(SecretForm {
+                key: " DB_PASSWORD ".into(),
+                value: "hunter2".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            crate::secrets::load().unwrap().env_for("site"),
+            vec![("DB_PASSWORD".to_string(), "hunter2".to_string())],
+        );
+
+        let page = detail_body("site", false, None).await.unwrap().0;
+        assert!(page.contains("DB_PASSWORD"), "{page}");
+        assert!(!page.contains("hunter2"), "values are never rendered");
+        assert!(
+            !page.contains("Import from Infisical"),
+            "no import button without a configured source"
+        );
+
+        let response = set_secret(
+            axum::extract::Path("site".to_string()),
+            axum::Form(SecretForm {
+                key: "lower-case".into(),
+                value: "x".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("environment variable"),
+            "the refusal explains the name rule: {text}"
+        );
+        assert!(
+            crate::secrets::load().unwrap().env_for("site").len() == 1,
+            "the invalid key stored nothing"
+        );
+
+        let response = delete_secret(axum::extract::Path((
+            "site".to_string(),
+            "DB_PASSWORD".to_string(),
+        )))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert!(crate::secrets::load().unwrap().env_for("site").is_empty());
+    }
+
+    /// The source form saves a configured source (blank path = default root),
+    /// refuses a missing Infisical project id and an unknown connection, and
+    /// "none" clears it again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_source_form_saves_validates_and_clears() {
+        let _env = TestEnv::new("source");
+
+        let mut app = config_crate::AppConfig::default();
+        app.upsert_infisical_connection(cloud_connection());
+        app.projects.push(site_project());
+        config::save_config(&app).unwrap();
+
+        let source_form = |connection: &str, project_id: &str| InfisicalSourceForm {
+            connection_id: connection.into(),
+            project_id: project_id.into(),
+            environment: " prod ".into(),
+            secret_path: "  ".into(),
+            recursive: Some("1".into()),
+            sync_on_deploy: None,
+        };
+
+        let response = save_infisical_source(
+            axum::extract::Path("site".to_string()),
+            axum::Form(source_form("cloud", "ip")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let project = config::load_config().unwrap().get("site").unwrap().clone();
+        assert_eq!(project.infisical.connection_id, "cloud");
+        assert_eq!(project.infisical.environment, "prod", "fields are trimmed");
+        assert_eq!(
+            project.infisical.secret_path, "/",
+            "a blank path is the root"
+        );
+        assert!(project.infisical.recursive);
+        assert!(!project.infisical.sync_on_deploy);
+
+        let response = save_infisical_source(
+            axum::extract::Path("site".to_string()),
+            axum::Form(source_form("cloud", " ")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = body_text(response).await;
+        assert!(text.contains("infisical project id is required"), "{text}");
+
+        let response = save_infisical_source(
+            axum::extract::Path("site".to_string()),
+            axum::Form(source_form("gone", "ip")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = body_text(response).await;
+        assert!(text.contains("'gone' does not exist"), "{text}");
+
+        let response = save_infisical_source(
+            axum::extract::Path("site".to_string()),
+            axum::Form(source_form("", "ip")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let project = config::load_config().unwrap().get("site").unwrap().clone();
+        assert!(!project.infisical.is_configured(), "none clears the source");
+        assert_eq!(project.infisical.secret_path, "/");
+
+        let response = import_secrets(axum::extract::Path("site".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("no Infisical source configured"),
+            "importing without a source is refused with a clear error: {text}"
+        );
     }
 }

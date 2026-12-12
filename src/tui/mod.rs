@@ -1074,6 +1074,13 @@ impl App {
                             )
                         })
                         .unwrap_or_default();
+                    // The Infisical source is managed through `webhookr
+                    // secrets source` and the web UI, not the wizard: carry
+                    // the stored one forward like the other non-wizard fields.
+                    let infisical = stored
+                        .as_ref()
+                        .map(|existing| existing.infisical.clone())
+                        .unwrap_or_default();
                     let project = ProjectConfig {
                         id,
                         name,
@@ -1109,6 +1116,7 @@ impl App {
                         env_file,
                         compose_project,
                         branches,
+                        infisical,
                     };
                     match project.validate() {
                         Ok(()) => {
@@ -1227,6 +1235,14 @@ impl App {
                 let id = self.config.projects[index].id.clone();
                 self.config.remove(&id);
                 config::save_config(&self.config)?;
+                // The stored deploy secrets go with the project; the config is
+                // already saved, so a failed cleanup is logged, not fatal.
+                if let Err(error) = crate::secrets::update(|store| {
+                    store.remove_project(&id);
+                    Ok(())
+                }) {
+                    eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
+                }
                 self.last_msg = Some(format!("deleted {id}"));
                 self.list_state.select(if self.config.projects.is_empty() {
                     None
