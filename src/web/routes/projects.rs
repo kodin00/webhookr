@@ -1696,16 +1696,17 @@ async fn trigger(id: &str, sync_source: bool, branch: Option<&str>) -> Result<Re
         } else {
             executor::deploy_project_with(&project, trigger).await
         };
-        if let Err(error) = result {
+        if let Err(error) = &result {
             eprintln!("webhookr: run failed to start: {error:#}");
         }
+        result
     });
 
     // Give the executor a moment to register its `running` record so we can
     // redirect straight to the live log instead of a stale list.
     for _ in 0..20 {
         if handle.is_finished() {
-            break;
+            return started_or_refused(handle.await);
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if let Some(run) = state::load_runs()
@@ -1716,9 +1717,22 @@ async fn trigger(id: &str, sync_source: bool, branch: Option<&str>) -> Result<Re
         }
     }
 
-    // No new record: almost always the single-flight guard refusing a
-    // concurrent run. Point at the project so the state is visible.
+    // Still starting and no record yet: point at the project so the state is
+    // visible once it lands.
     Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+}
+
+/// A run that ended inside the start-up window: send the browser to its log
+/// when it ran, or show why it never started (a run already in progress, a
+/// full disk) instead of a page where nothing seems to have happened.
+fn started_or_refused(
+    joined: Result<anyhow::Result<crate::state::RunRecord>, tokio::task::JoinError>,
+) -> Result<Response, WebError> {
+    match joined {
+        Ok(Ok(run)) => Ok(Redirect::to(&format!("/runs/{}", run.id)).into_response()),
+        Ok(Err(error)) => Err(WebError::new(StatusCode::CONFLICT, error)),
+        Err(error) => Err(anyhow::anyhow!("the run crashed while starting: {error}").into()),
+    }
 }
 
 // ----- rollback ------------------------------------------------------------
@@ -1936,16 +1950,17 @@ pub async fn rollback(
             source: Some("rollback (web UI)".to_string()),
         };
         let result = executor::rollback_project_with(&project, &run, restore_db, trigger).await;
-        if let Err(error) = result {
+        if let Err(error) = &result {
             eprintln!("webhookr: rollback failed to start: {error:#}");
         }
+        result
     });
 
     // Give the executor a moment to register its `running` record so we can
     // redirect straight to the live log instead of a stale list.
     for _ in 0..20 {
         if handle.is_finished() {
-            break;
+            return started_or_refused(handle.await);
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if let Some(run) = state::load_runs()
@@ -1956,8 +1971,8 @@ pub async fn rollback(
         }
     }
 
-    // No new record: almost always the single-flight guard refusing a
-    // concurrent run. Point at the project so the state is visible.
+    // Still starting and no record yet: point at the project so the state is
+    // visible once it lands.
     Ok(Redirect::to(&format!("/projects/{id}")).into_response())
 }
 

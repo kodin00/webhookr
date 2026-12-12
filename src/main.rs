@@ -2,6 +2,7 @@ mod backup;
 mod cli;
 mod cloudflare;
 mod config;
+mod disk;
 mod executor;
 mod github;
 mod infisical;

@@ -52,7 +52,16 @@ pub fn page(title: &str, body: Markup) -> Markup {
                         a href="/settings" { "Settings" }
                     }
                 }
-                main { (body) }
+                main {
+                    // Every page, so a full disk is visible before a deploy
+                    // fails on it rather than only after.
+                    @if let Some((full, message)) = crate::disk::status() {
+                        p class={ "alert " (if full { "alert-error" } else { "alert-warn" }) } {
+                            (message)
+                        }
+                    }
+                    (body)
+                }
                 footer class="footer" {
                     span { "webhookr " (version) }
                     span class="warn-inline" {
