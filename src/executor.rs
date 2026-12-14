@@ -376,6 +376,13 @@ async fn run(p: &ProjectConfig, mode: SyncMode, trigger: Trigger) -> Result<RunR
     if let Some(source) = trigger.source.as_deref() {
         let _ = writeln!(log, "# trigger: {source}");
     }
+    if !p.working_dir.trim().is_empty() {
+        let _ = writeln!(
+            log,
+            "# working dir: {}",
+            p.effective_working_dir().display()
+        );
+    }
 
     // The run a rollback undoes, recorded on both the `running` record and the
     // finalized one so the history shows the chain instead of a mystery jump
@@ -1171,16 +1178,21 @@ async fn deploy(
     if !Path::new(&p.path).exists() {
         bail!("project path does not exist: {}", p.path);
     }
+    let deploy_dir = p.effective_working_dir();
+    if !deploy_dir.is_dir() {
+        bail!("working directory does not exist: {}", deploy_dir.display());
+    }
+    let deploy_cwd = deploy_dir.to_string_lossy().into_owned();
     if p.uses_compose() {
-        let compose_path = Path::new(&p.path).join(&p.compose_file);
+        let compose_path = deploy_dir.join(&p.compose_file);
         if !compose_path.is_file() {
             bail!("compose file does not exist: {}", compose_path.display());
         }
         let env_file = p.env_file.trim();
-        if !env_file.is_empty() && !Path::new(&p.path).join(env_file).is_file() {
+        if !env_file.is_empty() && !deploy_dir.join(env_file).is_file() {
             bail!(
                 "env file does not exist: {}",
-                Path::new(&p.path).join(env_file).display()
+                deploy_dir.join(env_file).display()
             );
         }
         let mut base = vec!["compose"];
@@ -1202,7 +1214,7 @@ async fn deploy(
             apply_secret_env(&mut command, env);
             match exec(
                 command,
-                &p.path,
+                &deploy_cwd,
                 "docker compose pull",
                 log,
                 cancel,
@@ -1224,18 +1236,32 @@ async fn deploy(
         let mut command = Command::new("docker");
         command.args(&up);
         apply_secret_env(&mut command, env);
-        exec(command, &p.path, "docker compose up", log, cancel, redactor).await
+        exec(
+            command,
+            &deploy_cwd,
+            "docker compose up",
+            log,
+            cancel,
+            redactor,
+        )
+        .await
     } else {
         let mut command = Command::new("sh");
         command.args(["-c", p.command.as_str()]);
         command.env("WEBHOOKR_BRANCH", p.branch.trim());
         command.env("WEBHOOKR_PROJECT_ID", &p.id);
+        command.env("WEBHOOKR_WORKING_DIR", &deploy_cwd);
         if !p.compose_project.trim().is_empty() {
             command.env("WEBHOOKR_COMPOSE_PROJECT", p.compose_project.trim());
         }
         let env_file = p.env_file.trim();
         if !env_file.is_empty() {
-            let file = Path::new(&p.path).join(env_file);
+            let mut file = deploy_dir.join(env_file);
+            if !file.is_file() && !p.working_dir.trim().is_empty() {
+                // A working dir moved the deploy; an env file that predates
+                // it still lives in the checkout root.
+                file = Path::new(&p.path).join(env_file);
+            }
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("could not read env file {}", file.display()))?;
             // Values are exported but never logged.
@@ -1246,7 +1272,15 @@ async fn deploy(
         }
         // Deploy secrets come last so they win over the env file.
         apply_secret_env(&mut command, env);
-        exec(command, &p.path, "custom command", log, cancel, redactor).await
+        exec(
+            command,
+            &deploy_cwd,
+            "custom command",
+            log,
+            cancel,
+            redactor,
+        )
+        .await
     }
 }
 
@@ -2314,6 +2348,72 @@ mod tests {
         .unwrap();
         assert_eq!(super::summary_line(&path), None);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_command_runs_in_the_working_dir() {
+        let root =
+            std::env::temp_dir().join(format!("webhookr-workdir-{}", crate::util::new_run_id()));
+        let sub = root.join("sub/deploy");
+        fs::create_dir_all(&sub).unwrap();
+        let root = root.canonicalize().unwrap();
+        let sub = sub.canonicalize().unwrap();
+        let out = root.join("out.txt");
+
+        let mut project = ProjectConfig::new(
+            "site".into(),
+            "Site".into(),
+            root.to_string_lossy().into_owned(),
+            "main".into(),
+            format!(
+                "pwd -P > '{}'; printf '%s' \"$WEBHOOKR_WORKING_DIR\" >> '{}'",
+                out.display(),
+                root.join("env.txt").display()
+            ),
+            "secret".into(),
+            "github".into(),
+        );
+        project.working_dir = "sub/deploy".into();
+        assert_eq!(project.effective_working_dir(), root.join("sub/deploy"));
+
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("run.log"))
+            .unwrap();
+        let cancel = tokio::sync::Notify::new();
+        let outcome = super::deploy(&project, &[], None, &mut log, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ExecOutcome::Ran(true)));
+        assert_eq!(
+            fs::read_to_string(&out).unwrap().trim(),
+            sub.to_string_lossy()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("env.txt")).unwrap(),
+            root.join("sub/deploy").to_string_lossy()
+        );
+
+        // A working dir that is missing fails the deploy up front.
+        project.working_dir = "nope".into();
+        let error = super::deploy(&project, &[], None, &mut log, &cancel)
+            .await
+            .err()
+            .expect("missing working dir must fail");
+        assert!(format!("{error:#}").contains("working directory does not exist"));
+
+        // Env files fall back to the checkout root when the working dir has none.
+        project.working_dir = "sub/deploy".into();
+        project.env_file = ".env".into();
+        project.command = format!("printf '%s' \"$FROM_ENV\" > '{}'", out.display());
+        fs::write(root.join(".env"), "FROM_ENV=root-env\n").unwrap();
+        super::deploy(&project, &[], None, &mut log, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "root-env");
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn git(cwd: &std::path::Path, args: &[&str]) {

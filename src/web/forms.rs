@@ -350,6 +350,7 @@ impl ProjectForm {
 
         let project = ProjectConfig {
             id,
+            working_dir: existing.map(|p| p.working_dir.clone()).unwrap_or_default(),
             name: self.name.trim().to_string(),
             path: self.path.trim().to_string(),
             branch: self.branch.trim().to_string(),
@@ -477,7 +478,11 @@ impl ProjectForm {
             compose_project: project.compose_project.clone(),
             bt: BTreeMap::new(),
         };
-        let rows: Vec<BranchRow> = project.branches.iter().map(BranchRow::from_target).collect();
+        let rows: Vec<BranchRow> = project
+            .branches
+            .iter()
+            .map(BranchRow::from_target)
+            .collect();
         form.set_rows(&rows);
         form
     }

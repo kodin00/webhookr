@@ -185,7 +185,7 @@ async fn detect_via_compose(p: &ProjectConfig) -> Option<DbInfo> {
 
         let output = Command::new("docker")
             .args(&args)
-            .current_dir(&p.path)
+            .current_dir(p.effective_working_dir())
             .output()
             .await
             .ok();
@@ -381,9 +381,10 @@ pub async fn dump(
     command.args(compose_exec_args(db, dump_command(db.kind)));
     // The dump's stdout is the dump file itself — raw data, never redacted —
     // and its stderr is what the run log sees.
+    let cwd = p.effective_working_dir();
     match exec_streams(
         command,
-        &p.path,
+        &cwd.to_string_lossy(),
         "database dump",
         None,
         Some(dump_file),
@@ -625,8 +626,18 @@ async fn exec_step(
         command.env(key, value);
     }
     command.args(compose_exec_args(db, inner));
-    match crate::executor::exec_streams(command, &p.path, label, stdin, None, log, cancel, redactor)
-        .await?
+    let cwd = p.effective_working_dir();
+    match crate::executor::exec_streams(
+        command,
+        &cwd.to_string_lossy(),
+        label,
+        stdin,
+        None,
+        log,
+        cancel,
+        redactor,
+    )
+    .await?
     {
         ExecOutcome::Ran(ok) => Ok(StepOutcome::Ran(ok)),
         ExecOutcome::Cancelled => Ok(StepOutcome::Cancelled),

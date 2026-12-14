@@ -1081,8 +1081,14 @@ impl App {
                         .as_ref()
                         .map(|existing| existing.infisical.clone())
                         .unwrap_or_default();
+                    // Not a wizard field either: keep the stored working dir.
+                    let working_dir = stored
+                        .as_ref()
+                        .map(|existing| existing.working_dir.clone())
+                        .unwrap_or_default();
                     let project = ProjectConfig {
                         id,
+                        working_dir,
                         name,
                         git_token,
                         github_key_id,

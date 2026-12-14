@@ -88,19 +88,110 @@ pub fn listen_port(address: &str) -> u16 {
         .unwrap_or(9000)
 }
 
+/// Turn a stored domain / hostname into a base URL without a trailing slash.
+///
+/// A bare host gets `https://`; an explicit `http://` or `https://` is kept as
+/// written. Blank input yields `None`.
+pub fn domain_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("https://{trimmed}"))
+    }
+}
+
+/// Validate and normalize a user-entered public domain.
+///
+/// Blank means "no domain" (`Ok(None)`). A leading `https://` is dropped so
+/// `https://hooks.example.com/` is stored as `hooks.example.com`; `http://` is
+/// kept only when asked for explicitly. The host is lowercased.
+pub fn validate_domain(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("domain may not contain whitespace or control characters");
+    }
+    let (scheme, authority) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                bail!("domain scheme must be http:// or https://");
+            }
+            (Some(scheme), rest)
+        }
+        None => (None, trimmed),
+    };
+    // `http://` / `https:///` lose their slashes in the trim above and end up
+    // as a lone `http:`; a trailing ':' is never a valid host.
+    if authority.is_empty() || authority.ends_with(':') {
+        bail!("domain host is required");
+    }
+    if authority.contains(['/', '?', '#']) {
+        bail!("domain may not contain a path, query, or fragment");
+    }
+    if authority.starts_with('-') {
+        bail!("domain may not start with '-'");
+    }
+    let host = authority.to_ascii_lowercase();
+    Ok(Some(match scheme.as_deref() {
+        Some("http") => format!("http://{host}"),
+        _ => host,
+    }))
+}
+
+/// Replace the port in a `host:port` address, or append one when absent.
+pub fn replace_addr_port(addr: &str, port: u16) -> String {
+    match addr.rsplit_once(':') {
+        Some((host, _)) => format!("{host}:{port}"),
+        None => format!("{addr}:{port}"),
+    }
+}
+
+/// Parse a listen-address edit: either a bare port (applied to
+/// `current_addr`'s host) or a full `host:port`.
+pub fn parse_port_or_addr(input: &str, current_addr: &str) -> Result<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("enter a port or a host:port address");
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let port: u16 = trimmed
+            .parse()
+            .ok()
+            .filter(|p| *p >= 1)
+            .with_context(|| format!("invalid port {trimmed:?} (use 1-65535)"))?;
+        return Ok(replace_addr_port(current_addr, port));
+    }
+    let Some((host, port)) = trimmed.rsplit_once(':') else {
+        bail!("expected a port or host:port, got {trimmed:?}");
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid host in {trimmed:?}");
+    }
+    match port.parse::<u16>() {
+        Ok(p) if p >= 1 => {}
+        _ => bail!("invalid port {port:?} (use 1-65535)"),
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Public webhook URL for a project.
 ///
-/// Prefers a dedicated webhook hostname when one is configured. Otherwise the
-/// admin hostname doubles as the webhook host, since the admin port serves
+/// Prefers the top-level `domain` (`/hooks/{id}`). Otherwise the admin
+/// hostname doubles as the webhook host, since the admin port serves
 /// `/webhook/{id}` alongside the dashboard — that is the single-hostname setup.
 pub fn webhook_url(config: &AppConfig, project_id: &str) -> String {
-    if let Some(tunnel) = &config.cloudflare {
-        if !tunnel.hostname.trim().is_empty() {
-            return format!("https://{}/hooks/{project_id}", tunnel.hostname);
-        }
-        if let Some(admin) = tunnel.admin_hostname.as_deref() {
-            return format!("https://{admin}/webhook/{project_id}");
-        }
+    if let Some(base) = config.domain.as_deref().and_then(domain_base_url) {
+        return format!("{base}/hooks/{project_id}");
+    }
+    if let Some(base) = config.web.hostname.as_deref().and_then(domain_base_url) {
+        return format!("{base}/webhook/{project_id}");
     }
     if config.web.enabled {
         format!("http://{}/webhook/{project_id}", config.web.listen_addr)
@@ -113,25 +204,21 @@ pub fn webhook_url(config: &AppConfig, project_id: &str) -> String {
 /// party.
 ///
 /// Used for the `target_url` of a GitHub commit status, which GitHub renders as
-/// the status's "Details" link. Two deliberate differences from [`webhook_url`]:
-///
-/// - `cloudflare.hostname` is never used. It routes to the webhook listener,
-///   which serves only `/healthz` and `/webhook/{id}`; the run pages exist on
-///   the admin router alone, so a link built from it would always 404.
-/// - There is no fallback to a listen address. The default is loopback, and a
-///   `http://127.0.0.1:9001/...` link is dead for everyone who clicks it while
-///   also advertising internal topology to a third party. No link is better.
+/// the status's "Details" link. There is no fallback to a listen address: the
+/// default is loopback, and a `http://127.0.0.1:9001/...` link is dead for
+/// everyone who clicks it while also advertising internal topology to a third
+/// party. No link is better. The admin hostname wins; the top-level `domain`
+/// is the fallback (a single-hostname setup serves the admin UI there too).
 pub fn admin_base_url(config: &AppConfig) -> Option<String> {
     if !config.web.enabled {
         return None;
     }
-    let host = config
-        .cloudflare
-        .as_ref()
-        .and_then(|tunnel| tunnel.admin_hostname.as_deref())
-        .or(config.web.hostname.as_deref())?
-        .trim();
-    (!host.is_empty()).then(|| format!("https://{host}"))
+    config
+        .web
+        .hostname
+        .as_deref()
+        .and_then(domain_base_url)
+        .or_else(|| config.domain.as_deref().and_then(domain_base_url))
 }
 
 /// The exact shell command a deployment will run, for display.
@@ -329,6 +416,10 @@ pub struct ProjectConfig {
     /// of its own.
     #[serde(default)]
     pub infisical: InfisicalSource,
+    /// Directory deploy commands run in. Empty: the project `path`. Relative
+    /// values resolve against `path`.
+    #[serde(default)]
+    pub working_dir: String,
 }
 
 /// An extra branch a project deploys from the same checkout, with its own
@@ -365,6 +456,10 @@ pub struct BranchTarget {
     /// own database, distinct from the primary branch's).
     #[serde(default)]
     pub database: DatabaseConfig,
+    /// Directory this branch's deploy runs in. Empty: the project `path`.
+    /// Relative values resolve against `path`.
+    #[serde(default)]
+    pub working_dir: String,
 }
 
 impl BranchTarget {
@@ -379,6 +474,7 @@ impl BranchTarget {
             compose_project: String::new(),
             merge_sources: Vec::new(),
             database: DatabaseConfig::default(),
+            working_dir: String::new(),
         }
     }
 }
@@ -438,6 +534,20 @@ impl ProjectConfig {
             compose_project: String::new(),
             branches: Vec::new(),
             infisical: InfisicalSource::default(),
+            working_dir: String::new(),
+        }
+    }
+
+    /// Directory deploy commands (and database backups) run in: `working_dir`
+    /// resolved against `path`, or `path` itself when unset.
+    pub fn effective_working_dir(&self) -> PathBuf {
+        let wd = self.working_dir.trim();
+        if wd.is_empty() {
+            PathBuf::from(&self.path)
+        } else if Path::new(wd).is_absolute() {
+            PathBuf::from(wd)
+        } else {
+            Path::new(&self.path).join(wd)
         }
     }
 
@@ -479,6 +589,7 @@ impl ProjectConfig {
         };
         view.merge_sources = extra.merge_sources.clone();
         view.database = extra.database.clone();
+        view.working_dir = extra.working_dir.clone();
         view.status_context = if self.status_context.trim().is_empty() {
             format!("webhookr/{}/{}", self.id, view.branch)
         } else {
@@ -633,6 +744,9 @@ impl ProjectConfig {
             if self.status_context.chars().count() > 100 {
                 bail!("status context must be at most 100 characters");
             }
+        }
+        if self.working_dir.chars().any(char::is_control) {
+            bail!("working directory may not contain control characters");
         }
         if !self.env_file.trim().is_empty() {
             validate_env_file(&self.env_file)?;
@@ -1116,6 +1230,9 @@ pub struct AppConfig {
     pub listen_addr: String,
     /// Configured projects.
     pub projects: Vec<ProjectConfig>,
+    /// Public domain that fronts the webhook listener (e.g. `hooks.example.com`).
+    #[serde(default)]
+    pub domain: Option<String>,
     /// Public hostname routed to the local listener through `cloudflared`.
     #[serde(default)]
     pub cloudflare: Option<CloudflareConfig>,
@@ -1141,6 +1258,7 @@ impl Default for AppConfig {
         Self {
             listen_addr: format!("0.0.0.0:{port}"),
             projects: Vec::new(),
+            domain: None,
             cloudflare: None,
             web: WebConfig::default(),
             telegram: TelegramConfig::default(),
@@ -1439,6 +1557,7 @@ mod tests {
         deploy_command_preview, AppConfig, BranchTarget, DatabaseConfig, InfisicalSource,
         ProjectConfig,
     };
+    use std::path::PathBuf;
 
     #[test]
     fn old_config_deserializes_with_deployment_defaults() {
@@ -1835,6 +1954,7 @@ mod tests {
             compose_project: String::new(),
             branches: Vec::new(),
             infisical: InfisicalSource::default(),
+            working_dir: String::new(),
         };
         project.validate().unwrap();
     }
@@ -1979,28 +2099,238 @@ mod tests {
             Some("https://deploy.example.com")
         );
 
-        // The tunnel's admin hostname wins. The webhook hostname is never used:
-        // it routes to a listener that does not serve the run pages at all.
-        config.cloudflare = Some(super::CloudflareConfig {
-            hostname: "hooks.example.com".into(),
-            account_id: "acct".into(),
-            zone_id: "zone".into(),
-            tunnel_id: "tunnel".into(),
-            tunnel_name: "webhookr".into(),
-            admin_hostname: Some("panel.example.com".into()),
-            admin_zone_id: None,
-        });
+        // The admin hostname wins over the webhook domain.
+        config.domain = Some("hooks.example.com".into());
         assert_eq!(
             super::admin_base_url(&config).as_deref(),
-            Some("https://panel.example.com")
+            Some("https://deploy.example.com")
         );
 
-        // A tunnel with only a webhook hostname still yields no admin link.
+        // Without an admin hostname the domain is the fallback.
         config.web.hostname = None;
-        if let Some(tunnel) = config.cloudflare.as_mut() {
-            tunnel.admin_hostname = None;
-        }
+        assert_eq!(
+            super::admin_base_url(&config).as_deref(),
+            Some("https://hooks.example.com")
+        );
+
+        // A blank hostname counts as unset; an explicit http:// is respected.
+        config.web.hostname = Some("  ".into());
+        config.domain = Some("http://lan.example.com".into());
+        assert_eq!(
+            super::admin_base_url(&config).as_deref(),
+            Some("http://lan.example.com")
+        );
+
+        // Disabling the admin UI removes the link whatever the domain is.
+        config.web.enabled = false;
         assert_eq!(super::admin_base_url(&config), None);
+    }
+
+    #[test]
+    fn webhook_url_prefers_domain_then_admin_hostname_then_listen_addr() {
+        let mut config = AppConfig::default();
+        config.listen_addr = "0.0.0.0:9000".into();
+        assert_eq!(
+            super::webhook_url(&config, "site"),
+            "http://0.0.0.0:9000/hooks/site"
+        );
+
+        config.web.enabled = true;
+        assert_eq!(
+            super::webhook_url(&config, "site"),
+            format!("http://{}/webhook/site", config.web.listen_addr)
+        );
+
+        config.web.hostname = Some("deploy.example.com/".into());
+        assert_eq!(
+            super::webhook_url(&config, "site"),
+            "https://deploy.example.com/webhook/site"
+        );
+
+        config.domain = Some("hooks.example.com".into());
+        assert_eq!(
+            super::webhook_url(&config, "site"),
+            "https://hooks.example.com/hooks/site"
+        );
+
+        config.domain = Some("http://hooks.example.com/".into());
+        assert_eq!(
+            super::webhook_url(&config, "site"),
+            "http://hooks.example.com/hooks/site"
+        );
+
+        // A blank domain is no domain.
+        config.domain = Some("   ".into());
+        assert_eq!(
+            super::webhook_url(&config, "site"),
+            "https://deploy.example.com/webhook/site"
+        );
+    }
+
+    #[test]
+    fn domain_base_url_adds_scheme_and_trims() {
+        use super::domain_base_url;
+        assert_eq!(domain_base_url(""), None);
+        assert_eq!(domain_base_url("  / "), None);
+        assert_eq!(
+            domain_base_url(" hooks.example.com/ ").as_deref(),
+            Some("https://hooks.example.com")
+        );
+        assert_eq!(
+            domain_base_url("http://a.test").as_deref(),
+            Some("http://a.test")
+        );
+        assert_eq!(
+            domain_base_url("https://a.test//").as_deref(),
+            Some("https://a.test")
+        );
+    }
+
+    #[test]
+    fn validate_domain_normalizes_and_rejects_bad_input() {
+        use super::validate_domain;
+        assert_eq!(validate_domain("   ").unwrap(), None);
+        assert_eq!(validate_domain("/").unwrap(), None);
+        assert_eq!(
+            validate_domain("https://Hooks.Example.com/")
+                .unwrap()
+                .as_deref(),
+            Some("hooks.example.com")
+        );
+        assert_eq!(
+            validate_domain("  hooks.example.com:8443 ")
+                .unwrap()
+                .as_deref(),
+            Some("hooks.example.com:8443")
+        );
+        assert_eq!(
+            validate_domain("HTTP://LAN.example.com")
+                .unwrap()
+                .as_deref(),
+            Some("http://lan.example.com")
+        );
+
+        for bad in [
+            "ftp://example.com",
+            "javascript://x",
+            "http://",
+            "https:///",
+            "-example.com",
+            "https://-example.com",
+            "example.com/path",
+            "https://example.com/path",
+            "example.com?x=1",
+            "example.com#frag",
+            "exa mple.com",
+            "example.com\n.evil",
+            "exam\u{7}ple.com",
+        ] {
+            assert!(validate_domain(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn port_helpers_replace_or_accept_addresses() {
+        use super::{parse_port_or_addr, replace_addr_port};
+        assert_eq!(replace_addr_port("0.0.0.0:9000", 8080), "0.0.0.0:8080");
+        assert_eq!(replace_addr_port("localhost", 8080), "localhost:8080");
+
+        assert_eq!(
+            parse_port_or_addr(" 9100 ", "127.0.0.1:9001").unwrap(),
+            "127.0.0.1:9100"
+        );
+        assert_eq!(
+            parse_port_or_addr("0.0.0.0:9200", "127.0.0.1:9001").unwrap(),
+            "0.0.0.0:9200"
+        );
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "65536",
+            "99999999999",
+            "host",
+            "host:0",
+            "host:abc",
+            ":9000",
+            "ho st:9000",
+            "host:70000",
+        ] {
+            assert!(
+                parse_port_or_addr(bad, "127.0.0.1:9001").is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn working_dir_resolves_validates_and_is_inherited_by_branch_targets() {
+        let mut project = ProjectConfig::new(
+            "site".into(),
+            "Site".into(),
+            "/tmp".into(),
+            "main".into(),
+            "true".into(),
+            "secret".into(),
+            "github".into(),
+        );
+        assert!(project.working_dir.is_empty());
+        assert_eq!(project.effective_working_dir(), PathBuf::from("/tmp"));
+
+        project.working_dir = "  deploy/app ".into();
+        assert_eq!(
+            project.effective_working_dir(),
+            PathBuf::from("/tmp/deploy/app")
+        );
+        project.working_dir = "/srv/elsewhere".into();
+        assert_eq!(
+            project.effective_working_dir(),
+            PathBuf::from("/srv/elsewhere")
+        );
+
+        project.working_dir = "bad\ndir".into();
+        assert!(project.validate().is_err());
+        project.working_dir = "ok".into();
+        project.validate().unwrap();
+
+        // Branch targets carry their own working dir; the primary keeps the
+        // project's.
+        let mut extra = BranchTarget::new("sandbox".into());
+        assert!(extra.working_dir.is_empty());
+        extra.working_dir = "sandbox".into();
+        extra.command = "true".into();
+        project.branches.push(extra);
+        assert_eq!(project.target("main").unwrap().working_dir, "ok");
+        let sandbox = project.target("sandbox").unwrap();
+        assert_eq!(sandbox.working_dir, "sandbox");
+        assert_eq!(
+            sandbox.effective_working_dir(),
+            PathBuf::from("/tmp/sandbox")
+        );
+        project.validate().unwrap();
+
+        project.branches[0].working_dir = "bad\tdir".into();
+        assert!(project.validate().is_err());
+    }
+
+    #[test]
+    fn old_config_has_no_domain_or_working_dir() {
+        let json = r#"{
+            "listen_addr": "0.0.0.0:9000",
+            "projects": [{
+                "id": "site", "name": "Site", "path": "/srv/site", "branch": "main",
+                "command": "./deploy.sh", "secret": "s", "verify_mode": "github",
+                "branches": [{ "branch": "sandbox" }]
+            }]
+        }"#;
+        let config: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.domain, None);
+        assert!(config.projects[0].working_dir.is_empty());
+        assert!(config.projects[0].branches[0].working_dir.is_empty());
+        assert_eq!(
+            config.projects[0].effective_working_dir(),
+            PathBuf::from("/srv/site")
+        );
     }
 
     #[test]
