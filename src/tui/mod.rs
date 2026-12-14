@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -25,8 +25,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::cloudflare;
-use crate::config::{self, AppConfig, ProjectConfig};
+use crate::config::{self, webhook_url, AppConfig, ProjectConfig, PRESETS};
 use crate::state;
 use crate::update;
 use crate::util;
@@ -49,13 +48,13 @@ const MENU: [(&str, &str, &str); 11] = [
     ("=", "List projects", "Inspect configured webhook routes"),
     ("~", "Edit project", "Change source or deployment settings"),
     ("@", "Show secret", "Reveal or rotate webhook credentials"),
-    ("C", "Cloudflare tunnel", "Publish port 9000 at a hostname"),
+    ("G", "Public domain", "Set domain used in webhook URLs"),
     ("-", "Remove project", "Delete a configured route"),
     ("#", "View run log", "Read output from the latest run"),
     (
         "W",
-        "Web admin UI",
-        "Toggle the browser dashboard on or off",
+        "Web UI & ports",
+        "Toggle web UI, change web UI or webhook port",
     ),
     (
         "^",
@@ -127,7 +126,7 @@ enum Screen {
     Menu,
     List { mode: ListMode },
     Wizard(Wizard),
-    Cloudflare(CloudflareWizard),
+    ServerSettings(ServerSettings),
     ConfirmDelete { index: usize },
     Key { index: usize },
     Log { text: String, scroll: u16 },
@@ -150,9 +149,10 @@ enum ListMode {
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
     Name,
-    Repository,
     Path,
+    Repository,
     Branch,
+    WorkDir,
     Preset,
     Deploy,
     Profiles,
@@ -161,15 +161,23 @@ enum Step {
     Confirm,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BrowserTarget {
+    Path,
+    WorkDir,
+}
+
 /// Step-by-step add/edit flow. The `id` is never edited by hand: it is derived
 /// from the name on add, and immutable on edit.
 struct Wizard {
     editing: Option<usize>,
     step: Step,
     name: Input,
-    repository: Input,
     path: Input,
+    repository: Input,
+    repo_autodetected: bool,
     branch: Input,
+    working_dir: Input,
     command: Input,
     preset: usize,
     compose_file: Input,
@@ -182,6 +190,7 @@ struct Wizard {
     /// Whether the Triggers step's merge-sources field owns the keys (Tab).
     merge_edit: bool,
     browser: Option<DirBrowser>,
+    browser_target: BrowserTarget,
     error: Option<String>,
     secret: String,
 }
@@ -192,9 +201,11 @@ impl Wizard {
             editing: None,
             step: Step::Name,
             name: Input::new(""),
-            repository: Input::new(""),
             path: Input::new(""),
+            repository: Input::new(""),
+            repo_autodetected: false,
             branch: Input::new("main"),
+            working_dir: Input::new(""),
             command: Input::new(""),
             preset: 0,
             compose_file: Input::new("compose.yaml"),
@@ -205,6 +216,7 @@ impl Wizard {
             merge_sources: Input::new(""),
             merge_edit: false,
             browser: None,
+            browser_target: BrowserTarget::Path,
             error: None,
             secret: util::generate_secret(),
         }
@@ -215,9 +227,11 @@ impl Wizard {
             editing: Some(index),
             step: Step::Name,
             name: Input::new(&p.name),
-            repository: Input::new(&p.repository),
             path: Input::new(&p.path),
+            repository: Input::new(&p.repository),
+            repo_autodetected: false,
             branch: Input::new(&p.branch),
+            working_dir: Input::new(&p.working_dir),
             command: Input::new(&p.command),
             preset: preset_index(&p.deploy_preset),
             compose_file: Input::new(&p.compose_file),
@@ -228,40 +242,32 @@ impl Wizard {
             merge_sources: Input::new(&p.merge_sources.join(",")),
             merge_edit: false,
             browser: None,
+            browser_target: BrowserTarget::Path,
             error: None,
             secret: p.secret.clone(),
         }
     }
 }
 
-use crate::config::PRESETS;
-
-#[derive(Clone, Copy, PartialEq)]
-enum CloudflareStep {
-    Hostname,
-    Token,
-    Confirm,
-}
-
-struct CloudflareWizard {
-    step: CloudflareStep,
-    hostname: Input,
-    token: Input,
+/// Network and domain settings screen: web UI toggle, web UI port/addr,
+/// webhook listen port/addr, and public domain.
+struct ServerSettings {
+    focused: usize, // 0..=4
+    web_enabled: bool,
+    web_addr: Input,
+    listen_addr: Input,
+    domain: Input,
     error: Option<String>,
 }
 
-impl CloudflareWizard {
-    fn new(config: &AppConfig) -> Self {
+impl ServerSettings {
+    fn new(config: &AppConfig, focused: usize) -> Self {
         Self {
-            step: CloudflareStep::Hostname,
-            hostname: Input::new(
-                config
-                    .cloudflare
-                    .as_ref()
-                    .map(|c| c.hostname.as_str())
-                    .unwrap_or(""),
-            ),
-            token: Input::new(""),
+            focused: focused.min(4),
+            web_enabled: config.web.enabled,
+            web_addr: Input::new(&config.web.listen_addr),
+            listen_addr: Input::new(&config.listen_addr),
+            domain: Input::new(config.domain.as_deref().unwrap_or("")),
             error: None,
         }
     }
@@ -574,8 +580,8 @@ impl App {
                 self.handle_wizard(key, w)?;
                 Ok(false)
             }
-            Screen::Cloudflare(w) => {
-                self.handle_cloudflare(key, w)?;
+            Screen::ServerSettings(s) => {
+                self.handle_server_settings(key, s)?;
                 Ok(false)
             }
             Screen::ConfirmDelete { index } => {
@@ -602,7 +608,7 @@ impl App {
             KeyCode::Char('p') => self.activate_menu(3),
             KeyCode::Char('e') => self.activate_menu(4),
             KeyCode::Char('s') => self.activate_menu(5),
-            KeyCode::Char('c') => self.activate_menu(6),
+            KeyCode::Char('g') => self.activate_menu(6),
             KeyCode::Char('d') => self.activate_menu(7),
             KeyCode::Char('l') => self.activate_menu(8),
             KeyCode::Char('w') => self.activate_menu(9),
@@ -638,10 +644,10 @@ impl App {
             3 => self.open_list(ListMode::Browse),
             4 => self.open_list(ListMode::Edit),
             5 => self.open_list(ListMode::Key),
-            6 => self.screen = Screen::Cloudflare(CloudflareWizard::new(&self.config)),
+            6 => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 3)),
             7 => self.open_list(ListMode::Remove),
             8 => self.open_list(ListMode::Log),
-            9 => self.toggle_web_ui(),
+            9 => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 0)),
             10 => self.self_update(),
             _ => {}
         }
@@ -685,38 +691,6 @@ impl App {
         };
     }
 
-    /// Flip the web admin UI on or off and persist it.
-    ///
-    /// Deliberately a toggle rather than a screen: everything else the UI needs
-    /// is configurable from the UI itself, so the TUI only has to make it
-    /// discoverable and reachable.
-    fn toggle_web_ui(&mut self) {
-        let enabling = !self.config.web.enabled;
-        if enabling {
-            if let Err(error) = self.config.web.validate(&self.config.listen_addr) {
-                self.last_msg = Some(format!("cannot enable web UI: {error:#}"));
-                return;
-            }
-        }
-        self.config.web.enabled = enabling;
-
-        match config::save_config(&self.config) {
-            Ok(()) if enabling => {
-                self.last_msg = Some(format!(
-                    "web UI enabled on http://{} — no login; put Access in front. Restart the daemon.",
-                    self.config.web.listen_addr
-                ));
-            }
-            Ok(()) => {
-                self.last_msg = Some("web UI disabled — restart the daemon to stop it".to_string());
-            }
-            Err(error) => {
-                self.config.web.enabled = !enabling;
-                self.last_msg = Some(format!("could not save: {error:#}"));
-            }
-        }
-    }
-
     fn open_list(&mut self, mode: ListMode) {
         if !self.config.projects.is_empty() && self.list_state.selected().is_none() {
             self.list_state.select(Some(0));
@@ -745,6 +719,13 @@ impl App {
             // Enter. Back to the menu afterwards, because `last_msg` — the
             // "started" / "can only roll back to a successful run" feedback —
             // is drawn there.
+            KeyCode::Char('s') if matches!(mode, ListMode::Browse) => {
+                if let Some(index) = self.selected_index() {
+                    self.screen = Screen::Key { index };
+                } else {
+                    self.screen = Screen::List { mode };
+                }
+            }
             KeyCode::Char('r') if matches!(mode, ListMode::Browse) => {
                 self.rollback_selected();
                 self.screen = Screen::Menu;
@@ -770,7 +751,7 @@ impl App {
                 self.screen = Screen::Menu;
             }
             ListMode::Update => {
-                self.trigger_project(i, &["update"]);
+                self.trigger_project(i, &["run"]);
                 self.screen = Screen::Menu;
             }
             ListMode::Remove => self.screen = Screen::ConfirmDelete { index: i },
@@ -867,9 +848,15 @@ impl App {
             match key {
                 KeyCode::Esc => {
                     w.browser = None;
-                    w.step = Step::Path;
+                    w.step = match w.browser_target {
+                        BrowserTarget::Path => Step::Path,
+                        BrowserTarget::WorkDir => Step::WorkDir,
+                    };
                 }
-                KeyCode::Char('c') => self.finish_path(&mut w),
+                KeyCode::Char('c') => match w.browser_target {
+                    BrowserTarget::Path => self.finish_path(&mut w),
+                    BrowserTarget::WorkDir => self.finish_workdir(&mut w),
+                },
                 KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
                     w.browser.as_mut().unwrap().up();
                 }
@@ -883,7 +870,10 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if let EnterResult::Choose = w.browser.as_mut().unwrap().enter() {
-                        self.finish_path(&mut w);
+                        match w.browser_target {
+                            BrowserTarget::Path => self.finish_path(&mut w),
+                            BrowserTarget::WorkDir => self.finish_workdir(&mut w),
+                        }
                     }
                 }
                 _ => {}
@@ -903,49 +893,60 @@ impl App {
                         w.error = Some("name is required".to_string());
                     } else {
                         w.error = None;
-                        w.step = Step::Repository;
+                        w.step = Step::Path;
                     }
                 }
-                KeyCode::Char(c) => w.name.insert(c),
-                KeyCode::Backspace => w.name.backspace(),
-                KeyCode::Delete => w.name.delete(),
-                KeyCode::Left => w.name.left(),
-                KeyCode::Right => w.name.right(),
-                KeyCode::Home => w.name.home(),
-                KeyCode::End => w.name.end(),
-                _ => {}
-            },
-            Step::Repository => match key {
-                KeyCode::Esc => w.step = Step::Name,
-                KeyCode::Enter => {
-                    w.error = None;
-                    w.step = Step::Path;
-                }
-                key => edit_input(key, &mut w.repository),
+                key => edit_input(key, &mut w.name),
             },
             Step::Path => match key {
-                KeyCode::Esc => w.step = Step::Repository,
+                KeyCode::Esc => w.step = Step::Name,
                 KeyCode::Enter => {
                     if w.path.value().trim().is_empty() {
                         w.error = Some("absolute checkout path is required".to_string());
                     } else {
                         w.error = None;
-                        w.step = Step::Branch;
+                        apply_git_autodetect(&mut w);
+                        w.step = Step::Repository;
                     }
                 }
                 KeyCode::Tab => self.open_browser(&mut w),
                 key => edit_input(key, &mut w.path),
             },
-            Step::Branch => match key {
+            Step::Repository => match key {
                 KeyCode::Esc => w.step = Step::Path,
+                KeyCode::Enter => {
+                    w.error = None;
+                    w.step = Step::Branch;
+                }
+                key => {
+                    if matches!(
+                        key,
+                        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                    ) {
+                        w.repo_autodetected = false;
+                    }
+                    edit_input(key, &mut w.repository);
+                }
+            },
+            Step::Branch => match key {
+                KeyCode::Esc => w.step = Step::Repository,
+                KeyCode::Enter => {
+                    w.error = None;
+                    w.step = Step::WorkDir;
+                }
+                key => edit_input(key, &mut w.branch),
+            },
+            Step::WorkDir => match key {
+                KeyCode::Esc => w.step = Step::Branch,
                 KeyCode::Enter => {
                     w.error = None;
                     w.step = Step::Preset;
                 }
-                key => edit_input(key, &mut w.branch),
+                KeyCode::Tab => self.open_workdir_browser(&mut w),
+                key => edit_input(key, &mut w.working_dir),
             },
             Step::Preset => match key {
-                KeyCode::Esc => w.step = Step::Branch,
+                KeyCode::Esc => w.step = Step::WorkDir,
                 KeyCode::Char('j') | KeyCode::Down | KeyCode::Right => {
                     w.preset = (w.preset + 1) % PRESETS.len();
                 }
@@ -1081,11 +1082,8 @@ impl App {
                         .as_ref()
                         .map(|existing| existing.infisical.clone())
                         .unwrap_or_default();
-                    // Not a wizard field either: keep the stored working dir.
-                    let working_dir = stored
-                        .as_ref()
-                        .map(|existing| existing.working_dir.clone())
-                        .unwrap_or_default();
+                    let working_dir = w.working_dir.value().trim().to_string();
+                    let project_id = id.clone();
                     let project = ProjectConfig {
                         id,
                         working_dir,
@@ -1128,12 +1126,24 @@ impl App {
                         Ok(()) => {
                             self.config.upsert(project);
                             config::save_config(&self.config)?;
-                            self.last_msg = Some(if w.editing.is_some() {
-                                "project saved".to_string()
+                            if w.editing.is_some() {
+                                self.last_msg = Some("project saved".to_string());
+                                self.screen = Screen::Menu;
+                            } else if let Some(index) = self
+                                .config
+                                .projects
+                                .iter()
+                                .position(|p| p.id == project_id)
+                            {
+                                self.list_state.select(Some(index));
+                                self.last_msg = Some(
+                                    "project added — webhook URL & deploy key ready".to_string(),
+                                );
+                                self.screen = Screen::Key { index };
                             } else {
-                                "project added".to_string()
-                            });
-                            self.screen = Screen::Menu;
+                                self.last_msg = Some("project added".to_string());
+                                self.screen = Screen::Menu;
+                            }
                         }
                         Err(e) => {
                             w.error = Some(format!("{e:#}"));
@@ -1157,8 +1167,35 @@ impl App {
             // Existing path: preselect "use this folder" so Enter keeps it.
             b.selected = 0;
         }
+        w.browser_target = BrowserTarget::Path;
         w.browser = Some(b);
         w.step = Step::Path;
+    }
+
+    /// Open the directory browser for `working_dir`, starting inside `path`
+    /// (or `path / working_dir` when set).
+    fn open_workdir_browser(&mut self, w: &mut Wizard) {
+        let project_root = w.path.value().trim();
+        let wd = w.working_dir.value().trim();
+        let candidate = if wd.is_empty() {
+            PathBuf::from(project_root)
+        } else if Path::new(wd).is_absolute() {
+            PathBuf::from(wd)
+        } else {
+            PathBuf::from(project_root).join(wd)
+        };
+        let start = if candidate.is_dir() {
+            candidate
+        } else {
+            PathBuf::from(project_root)
+        };
+        let mut b = DirBrowser::new(&start.to_string_lossy());
+        if !wd.is_empty() && start.is_dir() {
+            b.selected = 0;
+        }
+        w.browser_target = BrowserTarget::WorkDir;
+        w.browser = Some(b);
+        w.step = Step::WorkDir;
     }
 
     /// Accept the browser's current directory as the path and advance.
@@ -1166,71 +1203,102 @@ impl App {
         if let Some(b) = w.browser.take() {
             w.path = Input::new(&b.cwd.to_string_lossy());
         }
+        apply_git_autodetect(w);
         w.error = None;
-        w.step = Step::Branch;
+        w.step = Step::Repository;
     }
 
-    fn handle_cloudflare(&mut self, key: KeyCode, mut w: CloudflareWizard) -> Result<()> {
-        match w.step {
-            CloudflareStep::Hostname => match key {
-                KeyCode::Esc => {
-                    self.screen = Screen::Menu;
-                    return Ok(());
+    /// Accept the browser's current directory as the working directory and advance.
+    fn finish_workdir(&mut self, w: &mut Wizard) {
+        if let Some(b) = w.browser.take() {
+            let value = compute_workdir_value(w.path.value(), &b.cwd);
+            w.working_dir = Input::new(&value);
+        }
+        w.error = None;
+        w.step = Step::Preset;
+    }
+
+    fn handle_server_settings(&mut self, key: KeyCode, mut s: ServerSettings) -> Result<()> {
+        match key {
+            KeyCode::Esc => {
+                self.screen = Screen::Menu;
+                return Ok(());
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                s.focused = (s.focused + 4) % 5;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                s.focused = (s.focused + 1) % 5;
+            }
+            _ => match s.focused {
+                0 if matches!(key, KeyCode::Char(' ') | KeyCode::Enter) => {
+                    s.web_enabled = !s.web_enabled;
+                    s.error = None;
                 }
-                KeyCode::Enter => {
-                    if w.hostname.value().trim().is_empty() {
-                        w.error = Some("public hostname is required".to_string());
-                    } else {
-                        w.error = None;
-                        w.step = CloudflareStep::Token;
+                1..=3 if key == KeyCode::Enter => {
+                    s.focused += 1;
+                }
+                1 => {
+                    s.error = None;
+                    edit_input(key, &mut s.web_addr);
+                }
+                2 => {
+                    s.error = None;
+                    edit_input(key, &mut s.listen_addr);
+                }
+                3 => {
+                    s.error = None;
+                    edit_input(key, &mut s.domain);
+                }
+                4 if key == KeyCode::Enter => match self.save_server_settings(&s) {
+                    Ok(msg) => {
+                        self.last_msg = Some(msg);
+                        self.screen = Screen::Menu;
+                        return Ok(());
                     }
-                }
-                key => edit_input(key, &mut w.hostname),
-            },
-            CloudflareStep::Token => match key {
-                KeyCode::Esc => w.step = CloudflareStep::Hostname,
-                KeyCode::Enter => {
-                    if w.token.value().trim().is_empty() {
-                        w.error = Some("scoped API token is required".to_string());
-                    } else {
-                        w.error = None;
-                        w.step = CloudflareStep::Confirm;
-                    }
-                }
-                key => edit_input(key, &mut w.token),
-            },
-            CloudflareStep::Confirm => match key {
-                KeyCode::Esc => w.step = CloudflareStep::Token,
-                KeyCode::Enter => {
-                    // Carry forward any admin hostname already configured, so
-                    // re-running the wizard does not drop that ingress rule.
-                    let admin = self.config.web.hostname.clone();
-                    match cloudflare::provision(
-                        w.token.value(),
-                        Some(w.hostname.value()),
-                        admin.as_deref(),
-                        &self.config,
-                    ) {
-                        Ok(provisioned) => {
-                            let hostname = provisioned.config.hostname.clone();
-                            cloudflare::save(provisioned, &mut self.config)?;
-                            self.last_msg = Some(format!(
-                                "https://{hostname} configured — restart the daemon to connect"
-                            ));
-                            self.screen = Screen::Menu;
-                        }
-                        Err(error) => {
-                            w.error = Some(format!("{error:#}"));
-                            self.screen = Screen::Cloudflare(w);
-                        }
-                    }
-                    return Ok(());
-                }
+                    Err(err) => s.error = Some(format!("{err:#}")),
+                },
                 _ => {}
             },
         }
-        self.screen = Screen::Cloudflare(w);
+        self.screen = Screen::ServerSettings(s);
         Ok(())
+    }
+
+    fn save_server_settings(&mut self, s: &ServerSettings) -> Result<String> {
+        let web_addr = config::parse_port_or_addr(s.web_addr.value(), &self.config.web.listen_addr)?;
+        let listen_addr =
+            config::parse_port_or_addr(s.listen_addr.value(), &self.config.listen_addr)?;
+        let domain = config::validate_domain(s.domain.value())?;
+
+        let mut next_web = self.config.web.clone();
+        next_web.enabled = s.web_enabled;
+        next_web.listen_addr = web_addr;
+        next_web.validate(&listen_addr)?;
+
+        let listener_changed = next_web.enabled != self.config.web.enabled
+            || next_web.listen_addr != self.config.web.listen_addr
+            || listen_addr != self.config.listen_addr;
+        let domain_changed = domain != self.config.domain;
+
+        let mut next_config = self.config.clone();
+        next_config.web = next_web;
+        next_config.listen_addr = listen_addr;
+        next_config.domain = domain;
+        config::save_config(&next_config)?;
+        self.config = next_config;
+
+        Ok(match (listener_changed, domain_changed) {
+            (true, true) => {
+                "settings saved — webhook URLs updated; restart daemon for listener changes to take effect"
+                    .to_string()
+            }
+            (true, false) => {
+                "settings saved — restart daemon for listener changes to take effect".to_string()
+            }
+            (false, true) => "settings saved — webhook URLs updated".to_string(),
+            (false, false) => "settings saved".to_string(),
+        })
     }
 
     // ----- confirm-delete handling --------------------------------------
@@ -1319,9 +1387,9 @@ impl App {
                 self.render_wizard(f, &w);
                 self.screen = Screen::Wizard(w);
             }
-            Screen::Cloudflare(w) => {
-                self.render_cloudflare(f, &w);
-                self.screen = Screen::Cloudflare(w);
+            Screen::ServerSettings(s) => {
+                self.render_server_settings(f, &s);
+                self.screen = Screen::ServerSettings(s);
             }
             Screen::ConfirmDelete { index } => {
                 self.render_confirm(f, index);
@@ -1346,13 +1414,18 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(5),
+                Constraint::Length(6),
                 Constraint::Min(7),
                 Constraint::Length(1),
                 Constraint::Length(1),
             ])
             .split(area);
 
+        let domain_url = self
+            .config
+            .domain
+            .as_deref()
+            .and_then(config::domain_base_url);
         let banner = Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(
@@ -1368,24 +1441,32 @@ impl App {
             Line::from(vec![
                 Span::styled("listen  ", Style::default().fg(MUTED)),
                 Span::styled(self.config.listen_addr.clone(), Style::default().fg(WARN)),
+                Span::styled("    web ui  ", Style::default().fg(MUTED)),
+                Span::styled(
+                    self.config.web.listen_addr.clone(),
+                    Style::default().fg(ACCENT),
+                ),
+                Span::raw(" "),
+                if self.config.web.enabled {
+                    Span::styled("[on]", Style::default().fg(GOOD))
+                } else {
+                    Span::styled("[off]", Style::default().fg(MUTED))
+                },
                 Span::styled("    routes  ", Style::default().fg(MUTED)),
                 Span::styled(
                     format!("{:02}", self.config.projects.len()),
                     Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("    public  ", Style::default().fg(MUTED)),
-                Span::styled(
-                    self.config
-                        .cloudflare
-                        .as_ref()
-                        .map(|c| c.hostname.as_str())
-                        .unwrap_or("not configured"),
-                    Style::default().fg(if self.config.cloudflare.is_some() {
-                        GOOD
-                    } else {
-                        MUTED
-                    }),
-                ),
+            ]),
+            Line::from(vec![
+                Span::styled("domain  ", Style::default().fg(MUTED)),
+                match domain_url {
+                    Some(url) => Span::styled(url, Style::default().fg(GOOD)),
+                    None => Span::styled(
+                        "not set — press [g] or [w] to configure",
+                        Style::default().fg(MUTED),
+                    ),
+                },
             ]),
         ])
         .block(
@@ -1445,7 +1526,7 @@ impl App {
             Paragraph::new(key_hints(&[
                 ("j/k", "move"),
                 ("enter", "select"),
-                ("1-9/u/c/v", "jump"),
+                ("1-9/g/w/v", "jump"),
                 ("q", "quit"),
             ])),
             chunks[3],
@@ -1529,7 +1610,12 @@ impl App {
         f.render_widget(detail, h[1]);
 
         let hint = match mode {
-            ListMode::Browse => vec![("j/k", "move"), ("r", "rollback"), ("esc", "back")],
+            ListMode::Browse => vec![
+                ("j/k", "move"),
+                ("s", "deploy key"),
+                ("r", "rollback"),
+                ("esc", "back"),
+            ],
             ListMode::Edit => vec![("enter", "edit"), ("esc", "back")],
             ListMode::Run => vec![("enter", "run"), ("esc", "back")],
             ListMode::Update => vec![("enter", "update"), ("esc", "back")],
@@ -1554,6 +1640,11 @@ impl App {
             field_line("path", &p.path),
             field_line("source", display_or_dash(&p.repository)),
             field_line("branch", &p.branch),
+        ];
+        if !p.working_dir.trim().is_empty() {
+            lines.push(field_line("workdir", &p.working_dir));
+        }
+        lines.extend([
             field_line("deploy", p.preset_label()),
             if p.uses_compose() {
                 field_line("compose", &p.compose_file)
@@ -1562,7 +1653,7 @@ impl App {
             },
             field_line("verify", &p.verify_mode),
             field_line("webhook", &webhook_url(&self.config, &p.id)),
-        ];
+        ]);
         if !p.env_file.trim().is_empty() {
             lines.push(field_line("env file", &p.env_file));
         }
@@ -1643,88 +1734,103 @@ impl App {
         );
         f.render_widget(header, v[0]);
 
-        match w.step {
-            Step::Name => {
-                let id = slugify(w.name.value());
-                self.render_text_body(
+        if let Some(b) = &w.browser {
+            self.render_browser(f, v[1], b);
+        } else {
+            match w.step {
+                Step::Name => {
+                    let id = slugify(w.name.value());
+                    self.render_text_body(
+                        f,
+                        v[1],
+                        "Name",
+                        w.name.value(),
+                        w.name.cursor,
+                        Some(format!("id: {id}")),
+                    );
+                }
+                Step::Path => self.render_text_body(
                     f,
                     v[1],
-                    "Name",
-                    w.name.value(),
-                    w.name.cursor,
-                    Some(format!("id: {id}")),
-                );
-            }
-            Step::Repository => self.render_text_body(
-                f,
-                v[1],
-                "Repository",
-                w.repository.value(),
-                w.repository.cursor,
-                Some(
-                    "optional Git URL; used to clone when the checkout path is absent".to_string(),
+                    "Checkout path",
+                    w.path.value(),
+                    w.path.cursor,
+                    Some(
+                        "absolute destination path; press Tab to browse existing folders"
+                            .to_string(),
+                    ),
                 ),
-            ),
-            Step::Path => {
-                if let Some(b) = &w.browser {
-                    self.render_browser(f, v[1], b);
-                } else {
+                Step::Repository => {
+                    let note = if w.repo_autodetected {
+                        "auto-detected from git origin (press enter to keep, or edit)"
+                    } else {
+                        "optional Git URL; used to clone when the checkout path is absent"
+                    };
                     self.render_text_body(
                         f,
                         v[1],
-                        "Checkout path",
-                        w.path.value(),
-                        w.path.cursor,
-                        Some(
-                            "absolute destination path; press Tab to browse existing folders"
-                                .to_string(),
-                        ),
+                        "Repository",
+                        w.repository.value(),
+                        w.repository.cursor,
+                        Some(note.to_string()),
                     );
                 }
-            }
-            Step::Branch => self.render_text_body(
-                f,
-                v[1],
-                "Branch",
-                w.branch.value(),
-                w.branch.cursor,
-                Some("git branch to pull before running the command".to_string()),
-            ),
-            Step::Preset => self.render_presets(f, v[1], w),
-            Step::Deploy => {
-                if PRESETS[w.preset].0 == "custom" {
-                    self.render_text_body(
-                        f,
-                        v[1],
-                        "Command",
-                        w.command.value(),
-                        w.command.cursor,
-                        Some("shell command to run from the checkout directory".to_string()),
-                    );
-                } else {
-                    self.render_text_body(
-                        f,
-                        v[1],
-                        "Compose file",
-                        w.compose_file.value(),
-                        w.compose_file.cursor,
-                        Some(
-                            "relative path, e.g. compose.yaml or deploy/production.yml".to_string(),
-                        ),
-                    );
+                Step::Branch => self.render_text_body(
+                    f,
+                    v[1],
+                    "Branch",
+                    w.branch.value(),
+                    w.branch.cursor,
+                    Some("git branch to pull before running the command".to_string()),
+                ),
+                Step::WorkDir => self.render_text_body(
+                    f,
+                    v[1],
+                    "Working directory",
+                    w.working_dir.value(),
+                    w.working_dir.cursor,
+                    Some(
+                        "optional subdir (e.g. apps/api) or absolute path where deploy runs; blank = project root (Tab to browse)"
+                            .to_string(),
+                    ),
+                ),
+                Step::Preset => self.render_presets(f, v[1], w),
+                Step::Deploy => {
+                    if PRESETS[w.preset].0 == "custom" {
+                        self.render_text_body(
+                            f,
+                            v[1],
+                            "Command",
+                            w.command.value(),
+                            w.command.cursor,
+                            Some("shell command to run from the working directory".to_string()),
+                        );
+                    } else {
+                        self.render_text_body(
+                            f,
+                            v[1],
+                            "Compose file",
+                            w.compose_file.value(),
+                            w.compose_file.cursor,
+                            Some(
+                                "relative path, e.g. compose.yaml or deploy/production.yml"
+                                    .to_string(),
+                            ),
+                        );
+                    }
                 }
+                Step::Profiles => self.render_text_body(
+                    f,
+                    v[1],
+                    "Compose profiles",
+                    w.compose_profiles.value(),
+                    w.compose_profiles.cursor,
+                    Some("optional comma-separated profiles, e.g. web,worker".to_string()),
+                ),
+                Step::Verify => self.render_verify(f, v[1], w),
+                Step::Triggers => self.render_triggers(f, v[1], w),
+                Step::Confirm => self.render_confirm_wizard(f, v[1], w),
             }
-            Step::Profiles => self.render_text_body(
-                f,
-                v[1],
-                "Compose profiles",
-                w.compose_profiles.value(),
-                w.compose_profiles.cursor,
-                Some("optional comma-separated profiles, e.g. web,worker".to_string()),
-            ),
-            Step::Verify => self.render_verify(f, v[1], w),
-            Step::Triggers => self.render_triggers(f, v[1], w),
-            Step::Confirm => self.render_confirm_wizard(f, v[1], w),
         }
 
         if let Some(e) = &w.error {
@@ -1932,6 +2038,11 @@ impl App {
             None => slugify(w.name.value()),
         };
         let verify = if w.verify == 0 { "github" } else { "token" };
+        let workdir_display = if w.working_dir.value().trim().is_empty() {
+            "(project root)"
+        } else {
+            w.working_dir.value().trim()
+        };
         let lines = vec![
             Line::from(Span::styled(
                 "Review and save",
@@ -1940,9 +2051,10 @@ impl App {
             Line::raw(""),
             field_line("id", &id),
             field_line("name", w.name.value().trim()),
-            field_line("source", display_or_dash(w.repository.value().trim())),
             field_line("path", w.path.value().trim()),
+            field_line("source", display_or_dash(w.repository.value().trim())),
             field_line("branch", w.branch.value().trim()),
+            field_line("workdir", workdir_display),
             field_line("deploy", PRESETS[w.preset].1),
             if PRESETS[w.preset].0 == "custom" {
                 field_line("command", w.command.value().trim())
@@ -2038,7 +2150,7 @@ impl App {
         f.render_stateful_widget(list, chunks[1], &mut state);
     }
 
-    fn render_cloudflare(&self, f: &mut Frame, w: &CloudflareWizard) {
+    fn render_server_settings(&self, f: &mut Frame, s: &ServerSettings) {
         let area = f.area().inner(Margin {
             horizontal: 1,
             vertical: 1,
@@ -2046,89 +2158,172 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(5),
-                Constraint::Min(5),
+                Constraint::Length(4),
+                Constraint::Min(10),
                 Constraint::Length(1),
                 Constraint::Length(1),
             ])
             .split(area);
+
         let header = Paragraph::new(vec![
             Line::from(Span::styled(
-                "CLOUDFLARE TUNNEL",
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                "SERVER SETTINGS",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )),
-            cloudflare_progress(w.step),
+            Line::from(Span::styled(
+                "Configure web dashboard, listener ports, and public webhook domain",
+                Style::default().fg(MUTED),
+            )),
         ])
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(Span::styled(
-                    " public ingress // port 9000 ",
+                    " network // ports & domain ",
                     Style::default().fg(MUTED),
                 ))
                 .border_style(Style::default().fg(MUTED)),
         );
         f.render_widget(header, chunks[0]);
 
-        match w.step {
-            CloudflareStep::Hostname => self.render_text_body(
-                f,
-                chunks[1],
-                "Public hostname",
-                w.hostname.value(),
-                w.hostname.cursor,
-                Some(
-                    "example: hooks.example.com; the domain must already use Cloudflare DNS".into(),
-                ),
-            ),
-            CloudflareStep::Token => {
-                let masked = "*".repeat(w.token.value().chars().count());
-                self.render_text_body(
-                    f,
-                    chunks[1],
-                    "Scoped API token",
-                    &masked,
-                    w.token.cursor,
-                    Some(
-                        "needs Zone Read, DNS Write, and Cloudflare Tunnel Write; never retained"
-                            .into(),
-                    ),
-                );
+        let marker = |idx: usize| -> Span<'static> {
+            if s.focused == idx {
+                Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw("  ")
             }
-            CloudflareStep::Confirm => {
-                let lines = vec![
-                    Line::from(Span::styled(
-                        "Provision public ingress",
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::raw(""),
-                    field_line("public", &format!("https://{}", w.hostname.value().trim())),
-                    field_line(
-                        "origin",
-                        &format!("http://127.0.0.1:{}", listen_port(&self.config.listen_addr)),
-                    ),
-                    field_line("runtime", cloudflare::connector_label()),
-                    Line::raw(""),
-                    Line::from(Span::styled(
-                        "This creates a remote-managed tunnel and proxied CNAME record.",
-                        Style::default().fg(MUTED),
-                    )),
-                ];
-                f.render_widget(
-                    Paragraph::new(lines).block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(Span::styled(
-                                " confirm // Cloudflare API ",
-                                Style::default().fg(WARN),
-                            ))
-                            .border_style(Style::default().fg(MUTED)),
-                    ),
-                    chunks[1],
-                );
+        };
+        let label_style = |idx: usize| -> Style {
+            if s.focused == idx {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(WARN)
             }
+        };
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+
+        // Field 0: Web UI enabled
+        lines.push(Line::from(vec![
+            marker(0),
+            Span::styled(format!("{:<20}", "Web UI enabled"), label_style(0)),
+            if s.web_enabled {
+                Span::styled(
+                    "[x] enabled",
+                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("[ ] disabled", Style::default().fg(MUTED))
+            },
+        ]));
+        lines.push(Line::from(Span::styled(
+            "  press Space or Enter to toggle browser dashboard",
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::raw(""));
+
+        // Field 1: Web UI port / addr
+        let mut f1 = vec![
+            marker(1),
+            Span::styled(format!("{:<20}", "Web UI port / addr"), label_style(1)),
+        ];
+        if s.focused == 1 {
+            f1.extend(input_line(s.web_addr.value(), s.web_addr.cursor).spans);
+        } else {
+            f1.push(Span::styled(
+                s.web_addr.value().to_string(),
+                Style::default().fg(TEXT),
+            ));
         }
-        if let Some(error) = &w.error {
+        lines.push(Line::from(f1));
+        lines.push(Line::from(Span::styled(
+            "  enter port (e.g. 9001) or host:port (e.g. 127.0.0.1:9001)",
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::raw(""));
+
+        // Field 2: Webhook listen port / addr
+        let mut f2 = vec![
+            marker(2),
+            Span::styled(format!("{:<20}", "Webhook port / addr"), label_style(2)),
+        ];
+        if s.focused == 2 {
+            f2.extend(input_line(s.listen_addr.value(), s.listen_addr.cursor).spans);
+        } else {
+            f2.push(Span::styled(
+                s.listen_addr.value().to_string(),
+                Style::default().fg(TEXT),
+            ));
+        }
+        lines.push(Line::from(f2));
+        lines.push(Line::from(Span::styled(
+            "  enter port (e.g. 9000) or host:port (e.g. 0.0.0.0:9000)",
+            Style::default().fg(MUTED),
+        )));
+        lines.push(Line::raw(""));
+
+        // Field 3: Public domain
+        let mut f3 = vec![
+            marker(3),
+            Span::styled(format!("{:<20}", "Public domain"), label_style(3)),
+        ];
+        if s.focused == 3 {
+            f3.extend(input_line(s.domain.value(), s.domain.cursor).spans);
+        } else if s.domain.value().trim().is_empty() {
+            f3.push(Span::styled("(not set)", Style::default().fg(MUTED)));
+        } else {
+            f3.push(Span::styled(
+                s.domain.value().to_string(),
+                Style::default().fg(TEXT),
+            ));
+        }
+        lines.push(Line::from(f3));
+        lines.push(match config::validate_domain(s.domain.value()) {
+            Ok(Some(d)) => {
+                let base = config::domain_base_url(&d).unwrap_or_else(|| format!("https://{d}"));
+                Line::from(vec![
+                    Span::styled("  example URL: ", Style::default().fg(MUTED)),
+                    Span::styled(format!("{base}/hooks/<id>"), Style::default().fg(GOOD)),
+                ])
+            }
+            Ok(None) => Line::from(Span::styled(
+                "  blank clears domain; e.g. hooks.example.com -> https://hooks.example.com/hooks/<id>",
+                Style::default().fg(MUTED),
+            )),
+            Err(err) => Line::from(vec![
+                Span::styled("  ! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{err:#}"), Style::default().fg(BAD)),
+            ]),
+        });
+        lines.push(Line::raw(""));
+
+        // Field 4: Save changes button
+        lines.push(Line::from(vec![
+            marker(4),
+            Span::styled(
+                "[ Save changes ]",
+                if s.focused == 4 {
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
+                },
+            ),
+        ]));
+
+        let body = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Span::styled(" settings ", Style::default().fg(ACCENT)))
+                    .border_style(Style::default().fg(MUTED)),
+            )
+            .wrap(Wrap { trim: false });
+        f.render_widget(body, chunks[1]);
+
+        if let Some(error) = &s.error {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
@@ -2137,20 +2332,25 @@ impl App {
                 chunks[2],
             );
         }
-        f.render_widget(
-            Paragraph::new(key_hints(&[
-                (
-                    "enter",
-                    if w.step == CloudflareStep::Confirm {
-                        "provision"
-                    } else {
-                        "next"
-                    },
-                ),
-                ("esc", "back"),
-            ])),
-            chunks[3],
-        );
+
+        let hints = match s.focused {
+            0 => key_hints(&[
+                ("up/down/tab", "move"),
+                ("space/enter", "toggle"),
+                ("esc", "cancel"),
+            ]),
+            4 => key_hints(&[
+                ("up/down/tab", "move"),
+                ("enter", "save"),
+                ("esc", "cancel"),
+            ]),
+            _ => key_hints(&[
+                ("up/down/tab", "move"),
+                ("enter", "next"),
+                ("esc", "cancel"),
+            ]),
+        };
+        f.render_widget(Paragraph::new(hints), chunks[3]);
     }
 
     fn render_confirm(&self, f: &mut Frame, index: usize) {
@@ -2198,7 +2398,7 @@ impl App {
     fn render_key(&self, f: &mut Frame, index: usize) {
         let p = &self.config.projects[index];
         let webhook = webhook_url(&self.config, &p.id);
-        let lines = vec![
+        let mut lines = vec![
             Line::from(vec![
                 Span::styled("Project ", Style::default().fg(MUTED)),
                 Span::styled(
@@ -2208,25 +2408,33 @@ impl App {
             ]),
             Line::raw(""),
             field_line("webhook", &webhook),
-            field_line_hl("secret", &p.secret),
+            field_line_hl("deploy key", &p.secret),
+            field_line("verify", &p.verify_mode),
             Line::raw(""),
             Line::from(Span::styled(
                 "GitHub: Settings / Webhooks / Add webhook",
                 Style::default().fg(MUTED),
             )),
             Line::from(Span::styled(
-                "  Payload URL = webhook above | Secret = secret above (application/json)",
+                "  Payload URL = webhook above | Secret = deploy key above (application/json)",
                 Style::default().fg(MUTED),
             )),
         ];
-        let area = centered_rect(80, 50, f.area());
+        if self.config.domain.is_none() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "tip: configure a public domain from the main menu to use HTTPS URLs",
+                Style::default().fg(MUTED),
+            )));
+        }
+        let area = centered_rect(82, 58, f.area());
         f.render_widget(Clear, area);
         let para = Paragraph::new(lines)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(Span::styled(
-                        " credential // webhook ",
+                        " credential // webhook & deploy key ",
                         Style::default().fg(WARN),
                     ))
                     .border_style(Style::default().fg(MUTED)),
@@ -2297,7 +2505,7 @@ fn slugify(input: &str) -> String {
 /// A `label:  value` line with a dim label (aligned to a fixed width).
 fn field_line(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<9}"), Style::default().fg(WARN)),
+        Span::styled(format!("{label:<10}"), Style::default().fg(WARN)),
         Span::styled("  ", Style::default()),
         Span::styled(value.to_string(), Style::default().fg(TEXT)),
     ])
@@ -2306,7 +2514,7 @@ fn field_line(label: &str, value: &str) -> Line<'static> {
 /// Like [`field_line`] but with the value highlighted in the accent color.
 fn field_line_hl(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<9}"), Style::default().fg(WARN)),
+        Span::styled(format!("{label:<10}"), Style::default().fg(WARN)),
         Span::raw("  "),
         Span::styled(
             value.to_string(),
@@ -2353,35 +2561,20 @@ fn input_line(value: &str, cursor: usize) -> Line<'static> {
 /// Progress breadcrumb across the top of the wizard.
 fn step_progress(w: &Wizard) -> Line<'static> {
     let steps = [
-        "Name", "Source", "Path", "Branch", "Deploy", "Verify", "Triggers", "Confirm",
+        "Name", "Path", "Source", "Branch", "Workdir", "Deploy", "Verify", "Triggers", "Confirm",
     ];
     let cur = match w.step {
         Step::Name => 0,
-        Step::Repository => 1,
-        Step::Path => 2,
+        Step::Path => 1,
+        Step::Repository => 2,
         Step::Branch => 3,
-        Step::Preset | Step::Deploy | Step::Profiles => 4,
-        Step::Verify => 5,
-        Step::Triggers => 6,
-        Step::Confirm => 7,
+        Step::WorkDir => 4,
+        Step::Preset | Step::Deploy | Step::Profiles => 5,
+        Step::Verify => 6,
+        Step::Triggers => 7,
+        Step::Confirm => 8,
     };
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for (i, s) in steps.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" > ", Style::default().fg(MUTED)));
-        }
-        if i < cur {
-            spans.push(Span::styled(format!("[x] {s}"), Style::default().fg(GOOD)));
-        } else if i == cur {
-            spans.push(Span::styled(
-                format!("[>] {s}"),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(format!("[ ] {s}"), Style::default().fg(MUTED)));
-        }
-    }
-    Line::from(spans)
+    progress_line(&steps, cur)
 }
 
 fn wizard_hints(w: &Wizard) -> Line<'static> {
@@ -2398,10 +2591,12 @@ fn wizard_hints(w: &Wizard) -> Line<'static> {
     } else {
         match w.step {
             Step::Name => key_hints(&[("enter", "next"), ("esc", "cancel")]),
+            Step::Path | Step::WorkDir => {
+                key_hints(&[("tab", "browse"), ("enter", "next"), ("esc", "back")])
+            }
             Step::Repository | Step::Branch | Step::Deploy | Step::Profiles => {
                 key_hints(&[("enter", "next"), ("esc", "back")])
             }
-            Step::Path => key_hints(&[("tab", "browse"), ("enter", "next"), ("esc", "back")]),
             Step::Preset => key_hints(&[("j/k", "choose"), ("enter", "next"), ("esc", "back")]),
             Step::Verify => key_hints(&[("j/k", "toggle"), ("enter", "next"), ("esc", "back")]),
             Step::Triggers => key_hints(&[
@@ -2415,14 +2610,51 @@ fn wizard_hints(w: &Wizard) -> Line<'static> {
     }
 }
 
-fn cloudflare_progress(current: CloudflareStep) -> Line<'static> {
-    let names = ["Hostname", "Token", "Provision"];
-    let active = match current {
-        CloudflareStep::Hostname => 0,
-        CloudflareStep::Token => 1,
-        CloudflareStep::Confirm => 2,
-    };
-    progress_line(&names, active)
+/// Inspect `w.path` and pre-fill empty repository (and branch/compose file
+/// when adding a new project) from the detected git folder.
+fn apply_git_autodetect(w: &mut Wizard) {
+    let path = w.path.value().trim();
+    if path.is_empty() {
+        return;
+    }
+    let detected = util::detect_git_folder(Path::new(path));
+    if w.repository.value().trim().is_empty() {
+        if let Some(repo) = detected.repository {
+            w.repository = Input::new(&repo);
+            w.repo_autodetected = true;
+        }
+    }
+    if w.editing.is_none() {
+        if let Some(branch) = detected.branch {
+            w.branch = Input::new(&branch);
+        }
+        if let Some(file) = detected.compose_file {
+            w.compose_file = Input::new(&file);
+        }
+    }
+}
+
+/// Compute the stored `working_dir` from a folder picked in `DirBrowser`.
+///
+/// Equal to `project_path` becomes `""`; a child of `project_path` becomes a
+/// relative path (e.g. `apps/api`); anything outside stays absolute.
+fn compute_workdir_value(project_path: &str, chosen: &Path) -> String {
+    let base = Path::new(project_path.trim());
+    if let Ok(rel) = chosen.strip_prefix(base) {
+        if rel.as_os_str().is_empty() {
+            return String::new();
+        }
+        return rel.to_string_lossy().into_owned();
+    }
+    if let (Ok(canon_base), Ok(canon_chosen)) = (fs::canonicalize(base), fs::canonicalize(chosen)) {
+        if let Ok(rel) = canon_chosen.strip_prefix(&canon_base) {
+            if rel.as_os_str().is_empty() {
+                return String::new();
+            }
+            return rel.to_string_lossy().into_owned();
+        }
+    }
+    chosen.to_string_lossy().into_owned()
 }
 
 fn progress_line(names: &[&str], active: usize) -> Line<'static> {
@@ -2487,8 +2719,6 @@ fn display_or_dash(value: &str) -> &str {
     }
 }
 
-use crate::config::{listen_port, webhook_url};
-
 /// Consistent footer hints with colored key names and quiet descriptions.
 fn key_hints(hints: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
@@ -2532,8 +2762,14 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::path::Path;
+    use std::process::Command;
 
-    use super::MENU;
+    use super::{
+        apply_git_autodetect, compute_workdir_value, App, Input, ServerSettings, Wizard, MENU,
+    };
+    use crate::config::{self, AppConfig};
+    use crate::util;
 
     #[test]
     fn menu_marks_are_unique_ascii() {
@@ -2542,5 +2778,120 @@ mod tests {
             assert!(mark.is_ascii(), "menu mark must be ASCII: {mark}");
             assert!(marks.insert(mark), "duplicate menu mark: {mark}");
         }
+    }
+
+    #[test]
+    fn compute_workdir_value_handles_root_child_and_outside_paths() {
+        assert_eq!(compute_workdir_value("/srv/app", Path::new("/srv/app")), "");
+        assert_eq!(compute_workdir_value("/srv/app/", Path::new("/srv/app")), "");
+        assert_eq!(
+            compute_workdir_value("/srv/app", Path::new("/srv/app/apps/api")),
+            "apps/api"
+        );
+        assert_eq!(
+            compute_workdir_value("/srv/app", Path::new("/opt/other")),
+            "/opt/other"
+        );
+    }
+
+    #[test]
+    fn server_settings_validates_and_saves_ports_and_domain() {
+        let _guard = util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("webhookr-tui-test-{}", util::new_run_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("WEBHOOKR_CONFIG_DIR");
+        // Safety: serialized under CONFIG_DIR_TEST_LOCK for the test binary.
+        unsafe { std::env::set_var("WEBHOOKR_CONFIG_DIR", &dir) };
+
+        let mut app = App::new(AppConfig::default());
+
+        // Port collision must fail and leave config untouched.
+        let mut collision = ServerSettings::new(&app.config, 1);
+        collision.web_addr = Input::new("9000");
+        let err = app.save_server_settings(&collision).unwrap_err();
+        assert!(format!("{err:#}").contains("collides"));
+        assert!(!app.config.web.enabled);
+
+        // Invalid domain must fail and leave config untouched.
+        let mut bad_domain = ServerSettings::new(&app.config, 3);
+        bad_domain.domain = Input::new("https://hooks.example.com/extra");
+        assert!(app.save_server_settings(&bad_domain).is_err());
+        assert!(app.config.domain.is_none());
+
+        // Valid edits: bare web port, host:port webhook addr, web enabled, domain normalized.
+        let mut valid = ServerSettings::new(&app.config, 0);
+        valid.web_enabled = true;
+        valid.web_addr = Input::new("9005");
+        valid.listen_addr = Input::new("0.0.0.0:9100");
+        valid.domain = Input::new("https://Hooks.Example.Com/");
+        let msg = app.save_server_settings(&valid).unwrap();
+        assert!(msg.contains("restart daemon for listener changes to take effect"));
+        assert!(msg.contains("webhook URLs updated"));
+
+        assert!(app.config.web.enabled);
+        assert_eq!(app.config.web.listen_addr, "127.0.0.1:9005");
+        assert_eq!(app.config.listen_addr, "0.0.0.0:9100");
+        assert_eq!(app.config.domain.as_deref(), Some("hooks.example.com"));
+
+        let reloaded = config::load_config().unwrap();
+        assert_eq!(reloaded.web.listen_addr, "127.0.0.1:9005");
+        assert_eq!(reloaded.listen_addr, "0.0.0.0:9100");
+        assert_eq!(reloaded.domain.as_deref(), Some("hooks.example.com"));
+
+        // Clearing domain reports URL update without listener restart note.
+        let mut clear_domain = ServerSettings::new(&app.config, 3);
+        clear_domain.domain = Input::new("");
+        let msg = app.save_server_settings(&clear_domain).unwrap();
+        assert!(msg.contains("webhook URLs updated"));
+        assert!(!msg.contains("restart daemon"));
+        assert!(app.config.domain.is_none());
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("WEBHOOKR_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("WEBHOOKR_CONFIG_DIR") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_git_autodetect_prefills_new_wizard_and_respects_existing_values() {
+        let root = std::env::temp_dir().join(format!("webhookr-tui-git-{}", util::new_run_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "trunk"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://ghp_secret@github.com/me/site.git",
+        ]);
+        std::fs::write(root.join("compose.yml"), "services: {}\n").unwrap();
+
+        let mut w = Wizard::new_add();
+        w.path = Input::new(&root.to_string_lossy());
+        apply_git_autodetect(&mut w);
+        assert_eq!(w.repository.value(), "https://github.com/me/site.git");
+        assert!(w.repo_autodetected);
+        assert_eq!(w.branch.value(), "trunk");
+        assert_eq!(w.compose_file.value(), "compose.yml");
+
+        // When repository is already set, autodetect keeps it and does not mark autodetected.
+        let mut w2 = Wizard::new_add();
+        w2.path = Input::new(&root.to_string_lossy());
+        w2.repository = Input::new("git@github.com:me/custom.git");
+        apply_git_autodetect(&mut w2);
+        assert_eq!(w2.repository.value(), "git@github.com:me/custom.git");
+        assert!(!w2.repo_autodetected);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
