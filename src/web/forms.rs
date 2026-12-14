@@ -36,6 +36,10 @@ pub struct ProjectForm {
     pub branch: String,
     #[serde(default)]
     pub command: String,
+    /// Directory deploy commands run in. Empty: the project `path`. Relative
+    /// values resolve against `path`.
+    #[serde(default)]
+    pub working_dir: String,
     #[serde(default)]
     pub deploy_preset: String,
     #[serde(default)]
@@ -123,6 +127,7 @@ pub struct BranchRow {
     pub branch: String,
     pub preset: String,
     pub command: String,
+    pub working_dir: String,
     pub compose_file: String,
     /// Comma- or newline-separated.
     pub profiles: String,
@@ -135,10 +140,11 @@ pub struct BranchRow {
 }
 
 /// Field suffixes of a branch row, in render order.
-const ROW_FIELDS: [&str; 10] = [
+const ROW_FIELDS: [&str; 11] = [
     "branch",
     "preset",
     "command",
+    "working_dir",
     "compose_file",
     "profiles",
     "env_file",
@@ -154,6 +160,7 @@ impl BranchRow {
             branch: target.branch.clone(),
             preset: target.deploy_preset.clone(),
             command: target.command.clone(),
+            working_dir: target.working_dir.clone(),
             compose_file: target.compose_file.clone(),
             profiles: target.compose_profiles.join(", "),
             env_file: target.env_file.clone(),
@@ -169,6 +176,7 @@ impl BranchRow {
             "branch" => &mut self.branch,
             "preset" => &mut self.preset,
             "command" => &mut self.command,
+            "working_dir" => &mut self.working_dir,
             "compose_file" => &mut self.compose_file,
             "profiles" => &mut self.profiles,
             "env_file" => &mut self.env_file,
@@ -185,6 +193,7 @@ impl BranchRow {
             "branch" => &self.branch,
             "preset" => &self.preset,
             "command" => &self.command,
+            "working_dir" => &self.working_dir,
             "compose_file" => &self.compose_file,
             "profiles" => &self.profiles,
             "env_file" => &self.env_file,
@@ -209,6 +218,7 @@ impl BranchRow {
             target.deploy_preset = self.preset.trim().to_string();
         }
         target.command = self.command.trim().to_string();
+        target.working_dir = self.working_dir.trim().to_string();
         if !self.compose_file.trim().is_empty() {
             target.compose_file = self.compose_file.trim().to_string();
         }
@@ -350,6 +360,7 @@ impl ProjectForm {
 
         let project = ProjectConfig {
             id,
+            working_dir: self.working_dir.trim().to_string(),
             name: self.name.trim().to_string(),
             path: self.path.trim().to_string(),
             branch: self.branch.trim().to_string(),
@@ -450,6 +461,7 @@ impl ProjectForm {
             path: project.path.clone(),
             branch: project.branch.clone(),
             command: project.command.clone(),
+            working_dir: project.working_dir.clone(),
             deploy_preset: project.deploy_preset.clone(),
             compose_file: project.compose_file.clone(),
             compose_profiles: project.compose_profiles.join(", "),
@@ -477,7 +489,11 @@ impl ProjectForm {
             compose_project: project.compose_project.clone(),
             bt: BTreeMap::new(),
         };
-        let rows: Vec<BranchRow> = project.branches.iter().map(BranchRow::from_target).collect();
+        let rows: Vec<BranchRow> = project
+            .branches
+            .iter()
+            .map(BranchRow::from_target)
+            .collect();
         form.set_rows(&rows);
         form
     }
@@ -522,6 +538,7 @@ mod tests {
             path: "/tmp/webhookr-form-test".into(),
             branch: "main".into(),
             command: "./deploy.sh".into(),
+            working_dir: String::new(),
             deploy_preset: "custom".into(),
             compose_file: String::new(),
             compose_profiles: " web , , worker\nextra ".into(),
@@ -873,5 +890,45 @@ mod tests {
         assert_eq!(project.branches.len(), 2);
         assert_eq!(project.branches[0].compose_file, "sb.yml");
         assert_eq!(project.branches[1].command, "./stg.sh");
+    }
+
+    #[test]
+    fn working_dir_round_trips_for_project_and_branch_rows() {
+        let mut form = form();
+        form.working_dir = " apps/api ".into();
+        let mut row = sandbox_row();
+        row.working_dir = " apps/sandbox ".into();
+        form.set_rows(&[row]);
+
+        let project = form.to_project(None).unwrap();
+        assert_eq!(project.working_dir, "apps/api");
+        assert_eq!(project.branches[0].working_dir, "apps/sandbox");
+
+        let rebuilt = ProjectForm::from_project(&project);
+        assert_eq!(rebuilt.working_dir, "apps/api");
+        assert_eq!(rebuilt.branch_rows()[0].working_dir, "apps/sandbox");
+        assert_eq!(
+            rebuilt.to_project(Some(&project)).unwrap(),
+            project
+        );
+
+        let body = "name=My+Site&repository=https://example.com/site.git&\
+                    path=/tmp/webhookr-form-test&branch=main&command=./deploy.sh&\
+                    working_dir=%20deploy%2Fprod%20&\
+                    bt0_branch=sandbox&bt0_preset=compose_up&bt0_working_dir=%20deploy%2Fsandbox%20";
+        let parsed = serde_urlencoded::from_str::<ProjectForm>(body).unwrap();
+        let from_body = parsed.to_project(None).unwrap();
+        assert_eq!(from_body.working_dir, "deploy/prod");
+        assert_eq!(from_body.branches[0].working_dir, "deploy/sandbox");
+
+        // Clearing working_dir stores empty on edit.
+        let mut cleared = ProjectForm::from_project(&from_body);
+        cleared.working_dir = "   ".into();
+        let mut cleared_row = cleared.branch_rows()[0].clone();
+        cleared_row.working_dir = "  ".into();
+        cleared.set_rows(&[cleared_row]);
+        let after_clear = cleared.to_project(Some(&from_body)).unwrap();
+        assert!(after_clear.working_dir.is_empty());
+        assert!(after_clear.branches[0].working_dir.is_empty());
     }
 }

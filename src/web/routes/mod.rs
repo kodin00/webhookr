@@ -61,10 +61,6 @@ pub fn pages() -> Router<AppState> {
         .route("/runs/{run_id}/raw", get(runs::raw))
         .route("/runs/{run_id}/cancel", post(runs::cancel))
         .route("/settings", get(settings::index).post(settings::save))
-        .route(
-            "/settings/cloudflare",
-            get(settings::cloudflare_form).post(settings::cloudflare_save),
-        )
         // POST, like every other state-changing route: the CSRF guard exempts
         // GET, and a prefetched link must never replace the binary.
         .route("/settings/check-update", post(settings::check_update))

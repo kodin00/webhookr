@@ -2,8 +2,8 @@
 //!
 //! Server-rendered HTML with [htmx](https://htmx.org) for the interactive bits,
 //! served on its own port from the same process as the webhook listener. There
-//! is no login: the UI is expected to sit behind Cloudflare Access, and it is
-//! disabled unless explicitly switched on.
+//! is no login: the UI is expected to sit behind a reverse proxy with
+//! authentication, and it is disabled unless explicitly switched on.
 //!
 //! Handlers deliberately read and write `config.json` per request (via
 //! [`crate::config::update_config`]) rather than holding an in-memory copy, so
@@ -56,9 +56,9 @@ pub fn router(state: AppState) -> Router {
     let require_access = state.require_access_header;
 
     // The admin surface is gated; the webhook surface is not, and must not be.
-    // GitHub sends no `Sec-Fetch-Site` header and cannot complete a Cloudflare
-    // Access login, so putting either guard in front of `/webhook` would reject
-    // every real delivery. Those routes carry their own HMAC/token check.
+    // GitHub sends no `Sec-Fetch-Site` header and cannot complete an
+    // interactive login, so putting either guard in front of `/webhook` would
+    // reject every real delivery. Those routes carry their own HMAC/token check.
     let admin = Router::new()
         .merge(routes::pages())
         .merge(routes::fragments())
@@ -88,10 +88,11 @@ pub async fn serve(addr: &str, state: AppState) -> Result<()> {
 
 /// Reject state-changing requests that did not originate from this UI.
 ///
-/// Cloudflare Access does not prevent CSRF: its cookie rides along on
-/// cross-site form POSTs, so without this a page the operator visits elsewhere
-/// could create a project whose command is arbitrary shell and then trigger it.
-/// `Sec-Fetch-Site` is set by the browser and cannot be forged from script.
+/// A reverse proxy's auth session does not prevent CSRF: its cookie rides along
+/// on cross-site form POSTs, so without this a page the operator visits
+/// elsewhere could create a project whose command is arbitrary shell and then
+/// trigger it. `Sec-Fetch-Site` is set by the browser and cannot be forged from
+/// script.
 ///
 /// A missing header is rejected rather than allowed — every browser that can
 /// run this UI sends it, so absence means a non-browser client.

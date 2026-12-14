@@ -103,8 +103,8 @@
           </li>
           <li class="card reveal">
             <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M12 4v10M8 10l4 4 4-4M5 19h14"/></svg></span>
-            <h3>Automatic clone</h3>
-            <p>Give it a repository URL and it clones the branch for you. Private repositories work over HTTPS with an access token.</p>
+            <h3>Automatic clone &amp; detection</h3>
+            <p>Give it a repository URL to clone, or auto-detect the remote, branch and compose file from an existing checkout. Private repos work with shared GitHub keys or per-project tokens.</p>
           </li>
           <li class="card card-lg reveal">
             <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.6-6.4M3 4v5h5"/></svg></span>
@@ -114,7 +114,7 @@
           <li class="card reveal">
             <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M18 11a5 5 0 0 1-5 5H6"/></svg></span>
             <h3>Multi-branch deploys</h3>
-            <p>Deploy several branches from one repository, each with its own preset, compose file, env file and database settings.</p>
+            <p>Deploy several branches from one repository, each with its own preset, working directory, compose file, env file and database settings.</p>
           </li>
           <li class="card reveal">
             <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13"/></svg></span>
@@ -137,9 +137,9 @@
             <p>Post a message when a deploy starts, succeeds or fails, through a bot you own.</p>
           </li>
           <li class="card reveal">
-            <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M7 18a4 4 0 0 1-.6-7.96A6 6 0 0 1 18 9.5 4.5 4.5 0 0 1 17.5 18H7z"/></svg></span>
-            <h3>Cloudflare Tunnel</h3>
-            <p>Publish the webhook endpoint and admin UI on a real HTTPS hostname without opening ports.</p>
+            <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg></span>
+            <h3>Reverse proxy &amp; public domain</h3>
+            <p>Expose webhookr behind Nginx, Caddy or Traefik on your own HTTPS domain with <code>webhookr domain set</code>, and configure working directories per project or branch.</p>
           </li>
           <li class="card reveal">
             <span class="card-icon" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M4 5h16l-6 8v6l-4-2v-4L4 5z"/></svg></span>
@@ -169,7 +169,7 @@
           </li>
           <li class="reveal">
             <strong>Your deploy runs.</strong>
-            The Compose preset or custom command runs from the project directory. The run, its trigger, and its log are recorded.
+            The Compose preset or custom command runs from the project directory (or configured working directory). The run, its trigger, and its log are recorded.
           </li>
           <li class="reveal">
             <strong>You see the result.</strong>
@@ -192,10 +192,13 @@ webhookr add \
   --preset compose_build \
   --compose-file compose.production.yaml
 
-# 2. Get the secret + webhook URL (printed on add, or via:)
-webhookr key --id my-site
+# 2. Get the deploy key / webhook secret + URL (printed on add, or via:)
+webhookr key my-site
 
-# 3. Start the daemon (systemd recommended for production)
+# 3. Optional: set your public domain (used in webhook URLs)
+webhookr domain set hooks.example.com
+
+# 4. Start the daemon (systemd recommended for production)
 webhookr serve
 # ...or launch the interactive TUI
 webhookr</code></pre>

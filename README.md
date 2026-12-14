@@ -6,10 +6,10 @@ A self-hosted webhook runner. Point a GitHub (or generic) webhook at it, and
 when a webhook fires, webhookr does a `git pull` on the configured branch and
 runs your deploy command — logging everything so you can tail it later.
 
-Projects can be cloned automatically from a repository URL, deployed with
-built-in Docker Compose presets, and published on a real HTTPS hostname via an
-optional Cloudflare Tunnel. Manage it from a terminal UI, a CLI, or an optional
-browser dashboard.
+Projects can be cloned automatically from a repository URL (or auto-detected
+from an existing checkout), deployed with built-in Docker Compose presets, and
+exposed on your own HTTPS domain behind a reverse proxy. Manage it from a
+terminal UI, a CLI, or an optional browser dashboard.
 
 Every deploy records the commit it shipped, so a bad one can be undone:
 rollback redeploys any past successful run — restoring the database dump from
@@ -84,7 +84,6 @@ rather than installed from a release.
 
 - Rust (via [mise](https://mise.jdx.dev/)) — `.mise.toml` pins the toolchain.
 - Git, plus Docker with the Compose plugin for Compose presets.
-- An installed `cloudflared` binary or Docker when using Cloudflare Tunnel.
 
 ## Build
 
@@ -97,7 +96,7 @@ The binary is `target/release/webhookr`.
 ## Quick start
 
 ```sh
-# 1. Register a project (prompts for anything you don't pass)
+# 1. Register a project (auto-detects git remote, branch, and compose file from --path)
 webhookr add \
   --name "My Site" \
   --path /srv/my-site \
@@ -106,17 +105,21 @@ webhookr add \
   --preset compose_build \
   --compose-file compose.production.yaml
 
-# 2. Get the secret + webhook URL (printed on add, or via:)
-webhookr key --id my-site
+# 2. Get the deploy key / webhook secret + URL (printed on add, or via:)
+webhookr key my-site
 
-# 3. Start the daemon (systemd recommended for production)
+# 3. Optional: set your public domain (used in webhook URLs)
+webhookr domain set hooks.example.com
+
+# 4. Start the daemon (systemd recommended for production)
 webhookr serve
 # ...or launch the interactive TUI
 webhookr
 ```
 
-`webhookr add` prints the generated secret once; use `webhookr key --id <id>`
-to show it again, and `--rotate` to roll it.
+`webhookr add` prints the generated deploy key once; use `webhookr key <id>`
+(aliases: `deploy-key`, `secret`) to show it again along with the webhook URL
+and setup snippet, and `--rotate` to roll it.
 
 ## CLI reference
 
@@ -126,21 +129,25 @@ Run `webhookr --help` for the same list.
 | --- | --- |
 | `webhookr` | Launch the interactive TUI (blocks until you quit). |
 | `webhookr serve [-p, --port <PORT>] [--web] [--no-web] [--web-port <PORT>]` | Run the daemon in the foreground; `--port` overrides the configured port. `--web` starts the admin UI for this run only. |
-| `webhookr web enable [--addr <ADDR>] [--hostname <HOST>]` | Turn the browser admin UI on (persisted). |
-| `webhookr web disable` / `webhookr web status` | Turn it off / show its status. |
-| `webhookr status` | Show the listen address, whether the daemon is up, and every project with its webhook URL and last-run status. |
+| `webhookr web enable [--port <PORT>] [--addr <ADDR>] [--hostname <HOST>]` | Turn the browser admin UI on (persisted). |
+| `webhookr web port <PORT\|HOST:PORT>` | Set the browser admin UI port or listen address. |
+| `webhookr web disable` / `webhookr web status` | Turn it off / show its status, listen address, and URLs. |
+| `webhookr domain` | Show the configured public domain. |
+| `webhookr domain set <DOMAIN>` / `webhookr domain clear` | Set or clear the public domain (e.g. `hooks.example.com`) used for webhook URLs (`https://<domain>/hooks/<id>`). |
+| `webhookr status` | Show the listen address, web UI status/port, public domain, whether the daemon is up, and every project with its webhook URL and last-run status. |
 | `webhookr list` | Table of configured projects, deployment presets, and last-run state. |
-| `webhookr add [...]` | Add a project from a local checkout or repository URL. |
-| `webhookr edit --id <ID> [...]` | Update source, deployment preset, Compose file/profiles, or webhook settings. |
-| `webhookr remove --id <ID> [--yes]` | Remove a project (prompts unless `--yes`). |
-| `webhookr key --id <ID> [--rotate]` | Show the project's secret (and webhook URL); `--rotate` generates a new one. |
-| `webhookr logs --id <ID> [--lines <N>]` | Tail the latest run's log (default 50 lines). |
-| `webhookr run --id <ID> [--no-pull]` | Pull the latest source, then run the deployment; `--no-pull` deploys the checkout as-is. |
+| `webhookr show <ID>` | Inspect a project's config, webhook URL, working directory, command preview, and recent runs (alias: `info`). |
+| `webhookr add [...]` | Add a project from a local checkout or repository URL (auto-detects `origin` remote, current branch, and compose file; supports `--workdir <DIR>`). |
+| `webhookr edit <ID> [...]` | Update source, deployment preset, `--workdir <DIR>`, Compose file/profiles, or webhook settings (`--id <ID>` also supported). |
+| `webhookr remove <ID> [--yes]` | Remove a project (prompts unless `--yes`; `--id <ID>` also supported). |
+| `webhookr key <ID> [--rotate]` | Show the project's webhook URL, deploy key/secret, and setup snippet; `--rotate` generates a new one (aliases: `deploy-key`, `secret`; `--id <ID>` also supported). |
+| `webhookr logs <ID> [--lines <N>]` | Tail the latest run's log (default 50 lines; `--id <ID>` also supported). |
+| `webhookr run <ID> [--no-pull] [--branch <BRANCH>]` | Pull the latest source, then run the deployment; `--no-pull` deploys the checkout as-is (`--id <ID>` also supported). |
 | `webhookr rollback <ID> [--to <RUN-OR-SHA>] [--no-db] [--yes]` | Roll a project back to a past successful run — the most recent, or the run id / commit sha `--to` names. `--no-db` skips the database restore; prompts unless `--yes`. |
 | `webhookr backup <ID>` | Dump the project's database right now, outside any deploy run — the same dump a pre-deploy backup takes. |
+| `webhookr github-key list\|add\|remove\|test` | Manage shared GitHub personal access tokens from the CLI (alias: `gh-key`). |
 | `webhookr secrets list\|set\|get\|unset\|import\|source --id <ID> [...]` | Manage the project's deploy secrets and their Infisical source; see [Deploy secrets](#deploy-secrets). |
 | `webhookr infisical list\|add\|remove\|test` | Manage Infisical connections (Machine Identities); see [Deploy secrets](#deploy-secrets). |
-| `webhookr cloudflare [--hostname hooks.example.com] [--admin-hostname deploy.example.com]` | Provision a Cloudflare Tunnel; at least one hostname required. Reads `CLOUDFLARE_API_TOKEN` or `--api-token`. |
 | `webhookr version [--offline]` | Show the running build and compare it with the published one. |
 | `webhookr update [--check]` | Replace this binary with the published build; `--check` only reports. |
 
@@ -155,18 +162,37 @@ secrets under [Deploy secrets](#deploy-secrets).
 | `compose_build` | `docker compose -f <file> up -d --build --remove-orphans` |
 | `compose_pull` | Pull images, then run Compose detached with orphan cleanup. |
 | `compose_up` | Run Compose detached without forcing a pull or rebuild. |
-| `custom` | Run the configured shell command from the project directory. |
+| `custom` | Run the configured shell command from the project directory (or configured working directory). |
+| --- | --- |
 
 Use `--compose-profile <name>` more than once to enable Compose profiles.
 Compose files must be relative to the checkout and cannot use `..` to escape it.
 
-### Private repositories
+### Working directory
 
-Set an **access token** on the project (web UI, `Source` section) to clone and
-pull private repos over HTTPS — a GitHub personal access token with read access
-to the repository. It is handed to git through a credential helper that reads
-an environment variable, so it never appears in the process list and is never
-written into the checkout's `.git/config`.
+Set `--workdir <dir>` (alias `--working-dir`) when a project's deploy command
+or Docker Compose setup lives in a subdirectory (e.g. `apps/api` or `deploy`)
+or another path, instead of wrapping commands in `cd subdir && ...`. Relative
+paths resolve from the project's checkout root; absolute paths are used as-is.
+
+- **CLI**: pass `--workdir <dir>` to `add`, `edit`, or `branch add`, or update
+  an extra branch with `webhookr branch set <project> <branch> workdir <dir>`.
+- **TUI**: the Add/Edit wizard includes a dedicated **Workdir** step with a
+  directory browser.
+- **Web UI**: set **Working directory** on the project form or per branch row.
+
+### Auto-detection & private repositories
+
+When adding a project from an existing folder, `webhookr add` and the TUI Add
+wizard auto-detect the git `origin` remote URL (sanitizing any embedded HTTP
+credentials), the current branch, and the Compose file.
+
+For private repositories over HTTPS, add a shared GitHub personal access token
+with `webhookr github-key add` (alias `gh-key`: `list`, `add`, `remove`, `test`)
+or set a per-project **access token** (web UI, `Source` section). Tokens are
+handed to git through a credential helper that reads an environment variable,
+so they never appear in the process list and are never written into the
+checkout's `.git/config`.
 
 If `--repository` is set and the project path does not exist, the first update
 clones that branch into the path. Later updates fetch, check out, and
@@ -176,9 +202,9 @@ fast-forward the same branch.
 
 A project can deploy more than one branch from the same checkout. The project's
 own branch is the **primary**; each **extra branch** carries its own preset or
-command, compose file, profiles, env file, compose project name, merge sources
-and database settings. Path, repository, secret, credentials and triggers are
-shared, and so is the webhook URL.
+command, working directory, compose file, profiles, env file, compose project
+name, merge sources and database settings. Path, repository, secret,
+credentials and triggers are shared, and so is the webhook URL.
 
 A delivery for a branch checks that branch out in the shared worktree, pulls
 it, and deploys with that branch's settings. Runs on one project never overlap,
@@ -188,9 +214,10 @@ so the branches take turns on the worktree.
 # develop is the primary branch (custom command); add sandbox alongside it
 webhookr branch add myapp sandbox \
   --preset compose_build \
+  --workdir apps/sandbox \
   --compose-file docker-compose.sandbox.yml \
   --env-file .env.sandbox
-webhookr run --id myapp --branch sandbox   # manual run of one branch
+webhookr run myapp --branch sandbox        # manual run of one branch
 ```
 
 - **Env file.** Compose presets pass it as `--env-file`. Custom commands get its
@@ -414,20 +441,24 @@ projects roll back code-only.
 
 An optional browser dashboard that does everything the TUI does — add, edit and
 remove projects, reveal and rotate secrets, trigger deploys, watch run logs
-stream live, and configure the Cloudflare Tunnel — with web forms instead of a
+stream live, and configure listeners and domains — with web forms instead of a
 terminal wizard.
 
 > **It has no login.** Anyone who can reach it can set a project's deploy
 > command and run it as the daemon's user, and can replace the webhookr binary.
-> Put Cloudflare Access (or an equivalent) in front of it before exposing it,
-> and set `User=` in the systemd unit so that user is not root.
+> Protect the admin UI behind a reverse proxy with authentication before
+> exposing it, and set `User=` in the systemd unit so that user is not root.
 
-Off by default. Turn it on with:
+Off by default. Turn it on or change its port with:
 
 ```sh
-webhookr web enable --addr 127.0.0.1:9001
+webhookr web enable --port 9001          # or --addr 127.0.0.1:9001
+webhookr web port 9002                   # update port (or host:port)
 sudo systemctl restart webhookr
 ```
+
+You can also toggle the Web UI and change its port/address under **Settings →
+Listeners** in the Web UI or from the `[W]` screen in the TUI.
 
 The UI runs inside the same `webhookr serve` process as the webhook listener.
 Its port serves **both** surfaces: the dashboard at `/`, and webhooks at
@@ -436,34 +467,19 @@ enough for everything.
 
 ### Reaching it
 
-The default bind is `127.0.0.1`, which still works through a Cloudflare Tunnel:
-`cloudflared` runs on the same host and connects to `http://127.0.0.1:<port>`.
-Binding to `0.0.0.0` would additionally expose the panel on the LAN and the
-server's public IP, where Access cannot protect it.
+The default bind is `127.0.0.1:9001`, which keeps the admin UI off the LAN and
+the server's public IP while a reverse proxy (Nginx, Caddy, Traefik, etc.) on
+the same host forwards traffic to `http://127.0.0.1:9001`.
 
-To publish it on one hostname, provision the tunnel with only an admin hostname
-— the admin port already serves webhooks too:
-
-```sh
-export CLOUDFLARE_API_TOKEN='scoped-token'
-webhookr cloudflare --admin-hostname deploy.example.com
-sudo systemctl restart webhookr
-```
-
-That gives you `https://deploy.example.com` for the dashboard and
-`https://deploy.example.com/webhook/<id>` for GitHub.
-
-> **Access needs a path exception.** GitHub cannot complete an Access login, so
-> a policy covering the whole hostname will silently break every delivery. In
-> the Access application for `deploy.example.com`, add a **Bypass** policy for
-> the path `/webhook/*` (and `/hooks/*` if you use the alias) ahead of your
-> normal policy. Those paths stay protected by the per-project HMAC/token check.
-
-To keep them apart, pass both hostnames and Access only the admin host:
-
-```sh
-webhookr cloudflare --hostname hooks.example.com --admin-hostname deploy.example.com
-```
+- **Separate hostnames** (recommended): proxy your public webhook domain (e.g.
+  `https://hooks.example.com`) to the webhook listener (`127.0.0.1:9000` or
+  `:9000`), and proxy an admin hostname (e.g. `https://deploy.example.com`)
+  with authentication to `127.0.0.1:9001`. Tell webhookr your webhook domain
+  with `webhookr domain set hooks.example.com`.
+- **Single hostname**: proxy `https://deploy.example.com` to `127.0.0.1:9001`,
+  and exempt `/webhook/*` and `/hooks/*` from reverse-proxy interactive
+  authentication so GitHub deliveries can reach them. Those paths stay
+  protected by the per-project HMAC/token check.
 
 For a quick look without persisting anything or exposing it at all:
 
@@ -476,34 +492,38 @@ webhookr serve --web --web-port 9001    # then browse http://127.0.0.1:9001
 | Page | What it does |
 | --- | --- |
 | `/` | Project cards with live status badges, and one-click deploy buttons. |
-| `/projects/new`, `/projects/{id}/edit` | The whole project form on one page, with a server-side directory picker for the checkout path. |
+| `/projects/new`, `/projects/{id}/edit` | The whole project form on one page, with a server-side directory picker for the checkout path and working directory. |
 | `/projects/{id}` | Config, webhook URL, reveal-on-click secret, recent runs. |
 | `/runs`, `/runs/{id}` | Run history and a log view that streams while a deploy is running, then stops polling by itself. |
-| `/settings`, `/settings/cloudflare` | Listen addresses, the running build with an update button, and tunnel provisioning. |
-| `/webhook/{id}` | The webhook receiver, on this same port. Not behind the CSRF or Access-header checks — it authenticates with the project secret instead. |
+| `/settings` | Listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, and the running build with an update button. |
+| `/webhook/{id}` | The webhook receiver, on this same port. Not behind CSRF checks — it authenticates with the project secret instead. |
 
 Requests that change anything are rejected unless the browser reports them as
-same-origin, so a page on another site cannot drive the panel using your Access
-session. Set `require_access_header` in the config to additionally reject any
-request that did not arrive through Cloudflare Access.
+same-origin, so a page on another site cannot drive the panel using your
+browser session.
 
 There is no build step and no CDN: the UI is server-rendered HTML, and htmx plus
 the stylesheet are compiled into the binary.
 
 ## TUI key bindings
 
+Run `webhookr` with no arguments to open the terminal UI. The top banner shows
+the `listen` address, `web ui` address/port (`[on]`/`[off]`), and `domain`.
+
 | Key | Action |
 | --- | --- |
 | `j` / `↓` | Select next project |
 | `k` / `↑` | Select previous project |
-| `a` | Add a project |
+| `a` | Add a project (auto-detects remote, branch, and compose file; includes Workdir step) |
 | `e` | Edit the selected project |
 | `d` | Delete the selected project |
 | `r` | Run the selected project; on a run, roll back to it |
 | `u` | Clone/pull and deploy the selected project |
+| `p` | List configured projects |
+| `s` | Show or rotate the selected project's deploy key / webhook secret |
 | `l` | View the selected project's log |
-| `c` | Configure Cloudflare Tunnel |
-| `w` | Toggle the web admin UI on or off |
+| `g` | Set or clear the public domain |
+| `w` | Toggle the web admin UI, change Web UI or webhook port/address, or set domain |
 | `v` | Update webhookr to the published build |
 | `q` | Quit |
 
@@ -511,9 +531,9 @@ the stylesheet are compiled into the binary.
 
 In your repo: **Settings → Webhooks → Add webhook**:
 
-- **Payload URL**: `http://<vps-ip>:9000/hooks/<id>`
+- **Payload URL**: `https://<domain>/hooks/<id>` (when a public domain is set) or `http://<vps-ip>:9000/hooks/<id>`
 - **Content type**: `application/json`
-- **Secret**: the project's secret (`webhookr key --id <id>`)
+- **Secret**: the project's deploy key / secret (`webhookr key <id>`)
 
 webhookr verifies the `X-Hub-Signature-256` header against the project's secret
 before running anything.
@@ -586,10 +606,11 @@ that commit up anyway and supersedes the `error`.
 Posting a status can never fail or delay a deploy — anything that goes wrong is
 written into the run log as a `# github status:` line and otherwise ignored.
 
-The **Details** link points at `/runs/<run-id>` on the admin UI, using the
-tunnel's admin hostname. With only a loopback address the link is omitted
-rather than pointing at `127.0.0.1`; the webhook hostname is never used for it.
-Following the link hits Cloudflare Access normally and needs no bypass policy.
+The **Details** link points at `/runs/<run-id>` on the admin UI, using its
+configured public hostname (or the top-level public domain when both share one
+host). With only a loopback address the link is omitted rather than pointing at
+`127.0.0.1`; a separate webhook-only hostname is never used for it. Following
+the link goes through your reverse proxy's authentication normally.
 
 ### GitHub Enterprise
 
@@ -641,26 +662,22 @@ X-Webhookr-Key: <secret>
 Any `POST` to the hook URL carrying the correct `X-Webhookr-Key` header
 triggers the deploy.
 
-## Cloudflare Tunnel
+## Reverse proxy & public domain
 
-Choose `Cloudflare tunnel` on the main screen, or run:
+Expose webhookr's listener behind your own reverse proxy (Nginx, Caddy, Traefik,
+etc.) with TLS, then tell webhookr your public domain so generated webhook URLs
+(`https://<domain>/hooks/<id>`) match across `add`, `key`, `show`, `status`,
+TUI, and Web UI:
 
 ```sh
-export CLOUDFLARE_API_TOKEN='scoped-token'
-webhookr cloudflare --hostname hooks.example.com
-sudo systemctl restart webhookr
+webhookr domain set hooks.example.com   # store public domain
+webhookr domain                         # show current domain
+webhookr domain clear                   # revert to raw listen address
 ```
 
-The token needs `Zone Read`, `DNS Write`, and `Cloudflare Tunnel Write` for the
-target account/zone. webhookr uses it once to create or update a remotely
-managed tunnel, its ingress rule, and a proxied CNAME. The API token is not
-stored; only the narrower runtime tunnel token is saved to
-`~/.config/webhookr/cloudflare-credentials.json` with owner-only permissions.
-
-At runtime webhookr starts an installed `cloudflared` binary, or falls back to
-the official `cloudflare/cloudflared` Docker image with host networking.
-Restart the daemon after changing tunnel configuration. The public webhook URL
-becomes `https://hooks.example.com/hooks/<id>`.
+You can also edit the public domain from the TUI (`[G]` or `[W]`) or in the
+Web UI under **Settings → Listeners → Public domain**. If you also expose the
+web admin UI, protect it behind reverse-proxy authentication.
 
 ## Files
 

@@ -1,4 +1,4 @@
-//! Server settings and Cloudflare Tunnel provisioning.
+//! Server settings.
 
 use anyhow::Result;
 use axum::{
@@ -10,7 +10,6 @@ use axum::{
 use maud::{html, Markup};
 use serde::Deserialize;
 
-use crate::cloudflare;
 use crate::config;
 use crate::update;
 use crate::web::views;
@@ -27,6 +26,8 @@ pub async fn index() -> Result<Markup, WebError> {
 #[derive(Deserialize)]
 pub struct SettingsForm {
     pub listen_addr: String,
+    #[serde(default)]
+    pub domain: String,
     pub web_listen_addr: String,
     #[serde(default)]
     pub require_access_header: Option<String>,
@@ -65,6 +66,7 @@ pub async fn save(Form(form): Form<SettingsForm>) -> Result<Response, WebError> 
         if listen_addr.is_empty() || listen_addr.rsplit_once(':').is_none() {
             anyhow::bail!("webhook listen address must be host:port");
         }
+        let domain = config::validate_domain(&form.domain)?;
         let mut web = cfg.web.clone();
         web.listen_addr = web_listen_addr.clone();
         web.require_access_header = require_access_header;
@@ -79,6 +81,7 @@ pub async fn save(Form(form): Form<SettingsForm>) -> Result<Response, WebError> 
         }
 
         cfg.listen_addr = listen_addr.clone();
+        cfg.domain = domain;
         cfg.web = web;
         cfg.telegram = telegram;
         Ok(())
@@ -121,11 +124,22 @@ fn settings_body(
                     span class="hint" { "Where GitHub delivers webhooks. Restart required after a change." }
                 }
                 label {
+                    span { "Public domain" span class="optional" { "optional" } }
+                    input type="text" name="domain"
+                          value=(cfg.domain.as_deref().unwrap_or(""))
+                          placeholder="hooks.example.com";
+                    span class="hint" {
+                        "Domain assigned to webhookr (e.g. hooks.example.com). Used to build \
+                         every project's webhook URL across the CLI, TUI, and web UI. Leave \
+                         blank to use the listen address."
+                    }
+                }
+                label {
                     span { "Admin UI listen address" }
                     input type="text" name="web_listen_addr" value=(cfg.web.listen_addr) required;
                     span class="hint" {
-                        "Keep this on 127.0.0.1 unless you know otherwise: cloudflared connects \
-                         from this same host, so loopback still works through the tunnel while \
+                        "Keep this on 127.0.0.1 when sitting behind a local reverse proxy like \
+                         Nginx, Caddy, or Traefik — loopback stays reachable from the proxy while \
                          keeping the port off the public interface."
                     }
                 }
@@ -211,22 +225,6 @@ fn settings_body(
         // version-check form below, because nested forms are dropped by the
         // HTML parser — see the button inside the Telegram fieldset.
         form id="telegram-test" method="post" action="/settings/telegram-test" {}
-
-        section class="card" {
-            h2 { "Cloudflare Tunnel" }
-            @match &cfg.cloudflare {
-                Some(tunnel) => {
-                    (views::code_field("Webhook hostname", &tunnel.hostname))
-                    @match &tunnel.admin_hostname {
-                        Some(host) => (views::code_field("Admin hostname", host)),
-                        None => p class="muted" { "No admin hostname routed yet." }
-                    }
-                    (views::code_field("Tunnel", &tunnel.tunnel_name))
-                }
-                None => p class="muted" { "Not configured." }
-            }
-            p { a class="button" href="/settings/cloudflare" { "Configure tunnel" } }
-        }
 
         section class="card" {
             h2 { "GitHub accounts" }
@@ -670,149 +668,6 @@ pub async fn self_update() -> Result<Response, WebError> {
     }
 }
 
-// ----- Cloudflare --------------------------------------------------------
-
-#[derive(Deserialize)]
-pub struct CloudflareForm {
-    pub api_token: String,
-    pub hostname: String,
-    #[serde(default)]
-    pub admin_hostname: String,
-}
-
-pub async fn cloudflare_form() -> Result<Markup, WebError> {
-    let cfg = config::load_config()?;
-    Ok(views::page(
-        "Cloudflare Tunnel",
-        cloudflare_body(&cfg, None),
-    ))
-}
-
-pub async fn cloudflare_save(Form(form): Form<CloudflareForm>) -> Result<Response, WebError> {
-    let cfg = config::load_config()?;
-    let token = form.api_token.trim().to_string();
-    let hostname = form.hostname.trim().to_string();
-    let admin = form.admin_hostname.trim().to_string();
-    let hostname_opt = (!hostname.is_empty()).then(|| hostname.clone());
-    let admin_opt = (!admin.is_empty()).then(|| admin.clone());
-
-    if token.is_empty() {
-        return Ok(render_cloudflare_error(&cfg, "An API token is required."));
-    }
-    if hostname_opt.is_none() && admin_opt.is_none() {
-        return Ok(render_cloudflare_error(
-            &cfg,
-            "Enter at least one hostname. Using only the admin hostname serves \
-             the dashboard and webhooks from that single host.",
-        ));
-    }
-
-    // `cloudflare::provision` uses the blocking reqwest client and makes
-    // several 30s-timeout calls. Running it inline would pin a runtime worker
-    // for minutes, stalling the webhook listener sharing this process.
-    let probe = cfg.clone();
-    let provisioned = tokio::task::spawn_blocking(move || {
-        cloudflare::provision(
-            &token,
-            hostname_opt.as_deref(),
-            admin_opt.as_deref(),
-            &probe,
-        )
-    })
-    .await
-    .map_err(|error| WebError::new(StatusCode::INTERNAL_SERVER_ERROR, error.into()))?;
-
-    match provisioned {
-        Ok(provisioned) => {
-            // Re-read under the lock so we don't clobber a concurrent edit.
-            config::update_config(|cfg| {
-                cfg.web.hostname = provisioned.config.admin_hostname.clone();
-                cloudflare::apply(provisioned, cfg)
-            })?;
-            Ok(Redirect::to("/settings").into_response())
-        }
-        Err(error) => Ok(render_cloudflare_error(&cfg, &format!("{error:#}"))),
-    }
-}
-
-fn render_cloudflare_error(cfg: &config::AppConfig, message: &str) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        views::page("Cloudflare Tunnel", cloudflare_body(cfg, Some(message))),
-    )
-        .into_response()
-}
-
-fn cloudflare_body(cfg: &config::AppConfig, error: Option<&str>) -> Markup {
-    let hostname = cfg
-        .cloudflare
-        .as_ref()
-        .map(|c| c.hostname.clone())
-        .unwrap_or_default();
-    let admin_hostname = cfg
-        .cloudflare
-        .as_ref()
-        .and_then(|c| c.admin_hostname.clone())
-        .or_else(|| cfg.web.hostname.clone())
-        .unwrap_or_default();
-
-    html! {
-        section class="page-head" { h1 { "Cloudflare Tunnel" } }
-        @if let Some(error) = error { (views::alert("error", error)) }
-
-        section class="card" {
-            p {
-                "Publishes this server at real HTTPS hostnames without opening a port. \
-                 The API token is used once and never stored — only the narrower runtime \
-                 tunnel token is saved."
-            }
-            p class="hint" {
-                "The token needs Zone Read, DNS Write, and Cloudflare Tunnel Write for the \
-                 target account and zone."
-            }
-        }
-
-        form method="post" action="/settings/cloudflare" class="card form" {
-            fieldset {
-                legend { "Hostnames" }
-                label {
-                    span { "Webhook hostname" }
-                    input type="text" name="hostname" value=(hostname) required
-                          placeholder="hooks.example.com";
-                    span class="hint" { "Where GitHub sends webhooks." }
-                }
-                label {
-                    span { "Admin hostname" span class="optional" { "optional" } }
-                    input type="text" name="admin_hostname" value=(admin_hostname)
-                          placeholder="deploy.example.com";
-                    span class="hint" {
-                        "Separate hostname for this UI. It must be separate: putting Access on \
-                         the webhook hostname would break GitHub, which cannot log in."
-                    }
-                }
-                label {
-                    span { "API token" }
-                    input type="password" name="api_token" required autocomplete="off"
-                          placeholder="scoped Cloudflare API token";
-                }
-            }
-            div class="form-actions" {
-                button type="submit" class="button primary" { "Provision tunnel" }
-                a class="button" href="/settings" { "Cancel" }
-            }
-        }
-
-        section class="card warn-card" {
-            h2 { "Before you expose the admin hostname" }
-            p {
-                "This UI has no login of its own. Anyone who can reach it can set a project's \
-                 deploy command and run it. Add a Cloudflare Access policy on the admin \
-                 hostname before using it."
-            }
-        }
-    }
-}
-
 // ----- GitHub accounts ---------------------------------------------------
 
 #[derive(Deserialize)]
@@ -927,6 +782,7 @@ mod tests {
     fn form(enabled: bool, chat_id: &str, bot_token: &str, clear: bool) -> SettingsForm {
         SettingsForm {
             listen_addr: "127.0.0.1:9000".into(),
+            domain: String::new(),
             web_listen_addr: "127.0.0.1:9001".into(),
             require_access_header: enabled.then(|| "1".into()),
             telegram_enabled: enabled.then(|| "1".into()),
@@ -1158,5 +1014,93 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn save_sets_validates_and_clears_public_domain() {
+        use axum::http::StatusCode;
+
+        let _config_dir = crate::util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct UnsetConfigDir;
+        impl Drop for UnsetConfigDir {
+            fn drop(&mut self) {
+                std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+                std::env::remove_var("WEBHOOKR_CONFIG");
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("webhookr-web-domain-{}", crate::util::new_run_id()));
+        std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+        std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+        let _unset = UnsetConfigDir;
+
+        config::save_config(&config::AppConfig::default()).unwrap();
+
+        let mut save_form = form(false, "", "", false);
+        save_form.domain = " https://Hooks.Example.com/ ".into();
+        let response = super::save(axum::Form(save_form)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            config::load_config().unwrap().domain.as_deref(),
+            Some("hooks.example.com")
+        );
+
+        // An invalid domain returns 422 and preserves the stored domain.
+        let mut bad_form = form(false, "", "", false);
+        bad_form.domain = "hooks.example.com/bad-path".into();
+        let response = super::save(axum::Form(bad_form)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            config::load_config().unwrap().domain.as_deref(),
+            Some("hooks.example.com")
+        );
+
+        // A blank domain clears it back to None.
+        let mut clear_form = form(false, "", "", false);
+        clear_form.domain = "   ".into();
+        let response = super::save(axum::Form(clear_form)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(config::load_config().unwrap().domain, None);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloudflare_settings_route_is_removed() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        let app = crate::web::router(crate::web::AppState {
+            require_access_header: false,
+        });
+
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/settings/cloudflare")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::NOT_FOUND);
+
+        let post_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings/cloudflare")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -35,8 +35,7 @@ const MAX_ERROR_SNIPPET: usize = 200;
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
     reqwest::Client::builder()
         // Not optional: GitHub answers 403 to a request with no User-Agent, and
-        // reqwest sends none by default. (Cloudflare's API does not care, which
-        // is why `cloudflare.rs` gets away without one.)
+        // reqwest sends none by default.
         .user_agent(concat!("webhookr/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
         .build()
