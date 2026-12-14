@@ -3,11 +3,12 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
 
 use crate::backup;
-use crate::cloudflare;
 use crate::config::{self, ProjectConfig};
 use crate::executor;
+use crate::github;
 use crate::infisical;
 use crate::secrets::{self, ImportInfo, SecretSource};
 use crate::server;
@@ -15,6 +16,67 @@ use crate::state;
 use crate::tui;
 use crate::update;
 use crate::util;
+
+/// Zero-dependency TTY/ANSI styling helper.
+///
+/// Emits ANSI escape sequences only when stdout is a terminal and `NO_COLOR`
+/// is unset, keeping piped output and CI logs clean.
+#[derive(Clone, Copy)]
+struct Style {
+    color: bool,
+}
+
+impl Style {
+    fn stdout() -> Self {
+        Self {
+            color: io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+
+    fn wrap(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.wrap("1", text)
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.wrap("2", text)
+    }
+
+    fn cyan(&self, text: &str) -> String {
+        self.wrap("36", text)
+    }
+
+    fn green(&self, text: &str) -> String {
+        self.wrap("32", text)
+    }
+
+    fn red(&self, text: &str) -> String {
+        self.wrap("31", text)
+    }
+
+    fn yellow(&self, text: &str) -> String {
+        self.wrap("33", text)
+    }
+
+    fn ok_tag(&self) -> String {
+        self.green("[ok]")
+    }
+
+    fn err_tag(&self) -> String {
+        self.red("[!!]")
+    }
+
+    fn warn_tag(&self) -> String {
+        self.yellow("[>>]")
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -52,11 +114,26 @@ pub enum Commands {
         #[command(subcommand)]
         action: WebAction,
     },
+    /// Manage the public domain used for webhook URLs
+    Domain {
+        #[command(subcommand)]
+        action: Option<DomainAction>,
+    },
     /// Show daemon + project status
     Status,
     /// List configured projects
     List,
-    /// Add a new project (prompts for anything not provided)
+    /// Show full configuration and recent runs for a project
+    #[command(visible_alias = "info")]
+    Show {
+        /// Project id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Project id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Add a new project (auto-detects git repo, branch, and compose file)
     Add {
         #[arg(long)]
         name: Option<String>,
@@ -64,21 +141,21 @@ pub enum Commands {
         id: Option<String>,
         #[arg(long)]
         path: Option<String>,
-        #[arg(long, default_value = "main")]
-        branch: String,
+        #[arg(long)]
+        branch: Option<String>,
         #[arg(long)]
         command: Option<String>,
         #[arg(long, default_value = "github")]
         verify_mode: String,
-        /// Git repository URL; cloned automatically when path is absent
-        #[arg(long, default_value = "")]
-        repository: String,
+        /// Git repository URL; auto-detected from checkout or cloned when path is absent
+        #[arg(long)]
+        repository: Option<String>,
         /// custom, compose_build, compose_pull, or compose_up
-        #[arg(long, default_value = "custom")]
-        preset: String,
+        #[arg(long)]
+        preset: Option<String>,
         /// Compose file relative to the project path
-        #[arg(long, default_value = "compose.yaml")]
-        compose_file: String,
+        #[arg(long)]
+        compose_file: Option<String>,
         /// Compose profile; repeat for multiple profiles
         #[arg(long = "compose-profile")]
         compose_profiles: Vec<String>,
@@ -96,11 +173,21 @@ pub enum Commands {
         /// Compose project name (`docker compose -p`) for the primary branch
         #[arg(long, default_value = "")]
         compose_project: String,
+        /// Working directory for deploy commands (relative to project path, or absolute)
+        #[arg(long = "workdir", visible_alias = "working-dir")]
+        workdir: Option<String>,
+        /// Shared GitHub key id (see `webhookr github-key list`)
+        #[arg(long = "github-key")]
+        github_key: Option<String>,
     },
     /// Edit an existing project
     Edit {
-        #[arg(long)]
-        id: String,
+        /// Project id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Project id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -133,6 +220,12 @@ pub enum Commands {
         /// Compose project name for the primary branch (empty string clears it)
         #[arg(long)]
         compose_project: Option<String>,
+        /// Working directory for deploy commands (empty string clears it)
+        #[arg(long = "workdir", visible_alias = "working-dir")]
+        workdir: Option<String>,
+        /// Shared GitHub key id (empty string clears it)
+        #[arg(long = "github-key")]
+        github_key: Option<String>,
     },
     /// Manage extra branch targets deployed from one project's checkout
     Branch {
@@ -141,17 +234,32 @@ pub enum Commands {
     },
     /// Remove a project
     Remove {
-        #[arg(long)]
-        id: String,
+        /// Project id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Project id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
         #[arg(long)]
         yes: bool,
     },
-    /// Show or rotate a project's webhook secret
+    /// Show or rotate a project's webhook secret / deploy key
+    #[command(visible_alias = "secret", visible_alias = "deploy-key")]
     Key {
-        #[arg(long)]
-        id: String,
+        /// Project id (interactive picker when omitted on a TTY)
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Project id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
         #[arg(long)]
         rotate: bool,
+    },
+    /// Manage shared GitHub access tokens
+    #[command(visible_alias = "gh-key")]
+    GithubKey {
+        #[command(subcommand)]
+        action: GithubKeyAction,
     },
     /// Manage a project's deploy secrets
     Secrets {
@@ -165,15 +273,23 @@ pub enum Commands {
     },
     /// Tail the latest run log for a project
     Logs {
-        #[arg(long)]
-        id: String,
+        /// Project id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Project id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
         #[arg(long, default_value_t = 50)]
         lines: usize,
     },
     /// Pull the latest source, then run the project's deployment
     Run {
-        #[arg(long)]
-        id: String,
+        /// Project id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Project id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
         /// Skip the Git update and deploy the checkout as-is
         #[arg(long)]
         no_pull: bool,
@@ -222,19 +338,57 @@ pub enum Commands {
         #[arg(long)]
         offline: bool,
     },
-    /// Provision a Cloudflare Tunnel and public hostname
-    Cloudflare {
-        /// Scoped API token (or set CLOUDFLARE_API_TOKEN)
-        #[arg(long, env = "CLOUDFLARE_API_TOKEN", hide_env_values = true)]
-        api_token: String,
-        /// Public hostname for the webhook listener, e.g. hooks.example.com.
-        /// Omit it to serve everything from --admin-hostname instead.
+}
+
+#[derive(Subcommand)]
+pub enum DomainAction {
+    /// Show the configured public domain and webhook URLs
+    Show,
+    /// Set the public domain (e.g. hooks.example.com)
+    Set {
+        /// Domain or base URL (scheme optional; defaults to https://)
+        domain: String,
+    },
+    /// Clear the configured public domain
+    Clear,
+}
+
+#[derive(Subcommand)]
+pub enum GithubKeyAction {
+    /// List configured GitHub keys (never prints tokens)
+    List,
+    /// Add or update a GitHub key; omit --token to read it from stdin
+    Add {
+        /// Key id slug (derived from label or GitHub login if omitted)
         #[arg(long)]
-        hostname: Option<String>,
-        /// Public hostname for the web admin UI. On its own it also serves
-        /// webhooks at /webhook/<id>.
+        id: Option<String>,
+        /// Human-friendly label (defaults to GitHub login or id)
         #[arg(long)]
-        admin_hostname: Option<String>,
+        label: Option<String>,
+        /// GitHub host (default: github.com)
+        #[arg(long)]
+        host: Option<String>,
+        /// Personal access token; when absent read from stdin
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove a GitHub key (refused while a project still uses it)
+    Remove {
+        /// Key id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Key id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Check a GitHub key by calling GET /user
+    Test {
+        /// Key id
+        #[arg(value_name = "ID")]
+        target: Option<String>,
+        /// Key id (alternative to positional ID)
+        #[arg(long = "id", value_name = "ID")]
+        id: Option<String>,
     },
 }
 
@@ -269,6 +423,9 @@ pub enum BranchAction {
         /// Comma-separated compose profiles
         #[arg(long, value_delimiter = ',')]
         profiles: Vec<String>,
+        /// Working directory relative to project path (or absolute)
+        #[arg(long = "workdir", visible_alias = "working-dir")]
+        workdir: Option<String>,
     },
     /// Remove an extra branch target
     Remove {
@@ -283,7 +440,7 @@ pub enum BranchAction {
         project: String,
         /// Branch name
         branch: String,
-        /// preset, command, compose_file, profiles, env_file, compose_project, or merge_sources
+        /// preset, command, compose_file, profiles, env_file, compose_project, merge_sources, or workdir
         key: String,
         /// New value (comma-separated for profiles / merge_sources; empty clears)
         value: String,
@@ -294,12 +451,20 @@ pub enum BranchAction {
 pub enum WebAction {
     /// Turn the admin UI on (persisted to config.json)
     Enable {
-        /// Bind address. Loopback still works through a Cloudflare Tunnel.
-        #[arg(long, default_value = "127.0.0.1:9001")]
-        addr: String,
-        /// Public hostname to route to the admin UI through the tunnel
+        /// Bind address (default: existing config or 127.0.0.1:9001). Put a reverse proxy with authentication in front before exposing it.
+        #[arg(long)]
+        addr: Option<String>,
+        /// Override the listen port (1-65535)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Public hostname for the admin UI
         #[arg(long)]
         hostname: Option<String>,
+    },
+    /// Change the admin UI listen port or host:port
+    Port {
+        /// Port number (e.g. 9005) or host:port (e.g. 0.0.0.0:9005)
+        port: String,
     },
     /// Turn the admin UI off
     Disable,
@@ -445,8 +610,10 @@ async fn handle(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Serve { .. } => unreachable!("serve is handled in run()"),
         Commands::Web { action } => cmd_web(action),
+        Commands::Domain { action } => cmd_domain(action.unwrap_or(DomainAction::Show)),
         Commands::Status => cmd_status(),
         Commands::List => cmd_list(),
+        Commands::Show { target, id } => cmd_show(target, id),
         Commands::Add {
             name,
             id,
@@ -462,6 +629,8 @@ async fn handle(cmd: Commands) -> Result<()> {
             merge_sources,
             env_file,
             compose_project,
+            workdir,
+            github_key,
         } => cmd_add(
             name,
             id,
@@ -477,8 +646,11 @@ async fn handle(cmd: Commands) -> Result<()> {
             merge_sources,
             env_file,
             compose_project,
+            workdir,
+            github_key,
         ),
         Commands::Edit {
+            target,
             id,
             name,
             path,
@@ -493,7 +665,10 @@ async fn handle(cmd: Commands) -> Result<()> {
             merge_sources,
             env_file,
             compose_project,
+            workdir,
+            github_key,
         } => cmd_edit(
+            target,
             id,
             name,
             path,
@@ -508,18 +683,22 @@ async fn handle(cmd: Commands) -> Result<()> {
             merge_sources,
             env_file,
             compose_project,
+            workdir,
+            github_key,
         ),
         Commands::Branch { action } => cmd_branch(action),
-        Commands::Remove { id, yes } => cmd_remove(id, yes),
-        Commands::Key { id, rotate } => cmd_key(id, rotate),
+        Commands::Remove { target, id, yes } => cmd_remove(target, id, yes),
+        Commands::Key { target, id, rotate } => cmd_key(target, id, rotate),
+        Commands::GithubKey { action } => cmd_github_key(action).await,
         Commands::Secrets { action } => cmd_secrets(action).await,
         Commands::Infisical { action } => cmd_infisical(action).await,
-        Commands::Logs { id, lines } => cmd_logs(id, lines),
+        Commands::Logs { target, id, lines } => cmd_logs(target, id, lines),
         Commands::Run {
+            target,
             id,
             no_pull,
             branch,
-        } => cmd_run(id, no_pull, branch).await,
+        } => cmd_run(target, id, no_pull, branch).await,
         Commands::Rollback {
             id,
             to,
@@ -530,19 +709,24 @@ async fn handle(cmd: Commands) -> Result<()> {
         Commands::Backup { id, branch } => cmd_backup(id, branch).await,
         Commands::Update { check } => cmd_update(check).await,
         Commands::Version { offline } => cmd_version(offline).await,
-        Commands::Cloudflare {
-            api_token,
-            hostname,
-            admin_hostname,
-        } => cmd_cloudflare(api_token, hostname, admin_hostname),
     }
 }
 
-/// Parse the port out of a `host:port` listen address, defaulting to 9000.
-fn parse_port(addr: &str) -> u16 {
-    addr.rsplit_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .unwrap_or(9000)
+/// Resolve a project/resource id from either a positional argument or `--id`.
+fn resolve_id(positional: Option<String>, flag: Option<String>) -> Result<String> {
+    let pos = positional
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let flg = flag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    match (pos, flg) {
+        (Some(p), Some(f)) if p == f => Ok(p),
+        (Some(p), Some(f)) => {
+            bail!("project id specified twice: positional '{p}' and --id '{f}'")
+        }
+        (Some(p), None) => Ok(p),
+        (None, Some(f)) => Ok(f),
+        (None, None) => bail!("project id is required; pass <id> or --id <id>"),
+    }
 }
 
 /// Read a trimmed line from stdin.
@@ -559,11 +743,77 @@ fn prompt(label: &str) -> Result<String> {
     read_line()
 }
 
-/// Resolve a required field from a flag, prompting when it's missing/empty.
-fn required(value: Option<String>, label: &str) -> Result<String> {
-    match value {
-        Some(v) if !v.trim().is_empty() => Ok(v),
-        _ => prompt(label),
+/// Prompt for a value with a default shown in brackets; blank input keeps the default.
+fn prompt_default(label: &str, default: &str) -> Result<String> {
+    if default.is_empty() {
+        return prompt(label);
+    }
+    print!("{label} [{default}]: ");
+    io::stdout().flush()?;
+    let input = read_line()?;
+    if input.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(input)
+    }
+}
+
+/// Current working directory, canonicalized when possible.
+fn canonical_cwd() -> Result<String> {
+    let cwd = std::env::current_dir().context("could not determine current directory")?;
+    let resolved = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+/// Expand `.` to the canonicalized current working directory.
+fn expand_dot_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed == "." {
+        canonical_cwd()
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Check whether a local TCP listener appears to be accepting connections for `addr`.
+fn is_listening(addr: &str) -> bool {
+    let port = config::listen_port(addr);
+    let host = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim())
+        .filter(|h| !h.is_empty() && *h != "0.0.0.0" && *h != "::" && *h != "[::]")
+        .unwrap_or("127.0.0.1");
+    let probe = format!("{host}:{port}");
+    if let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&probe) {
+        if let Some(sock) = addrs.next() {
+            return std::net::TcpStream::connect_timeout(
+                &sock,
+                std::time::Duration::from_millis(200),
+            )
+            .is_ok();
+        }
+    }
+    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+/// Format milliseconds into a concise human-readable duration.
+fn format_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_status(status: &str, style: &Style) -> String {
+    match status {
+        "success" => style.green(status),
+        "failed" => style.red(status),
+        "running" | "interrupted" | "cancelled" => style.yellow(status),
+        _ => style.dim(status),
     }
 }
 
@@ -581,22 +831,42 @@ pub(crate) fn slugify(name: &str) -> String {
     out
 }
 
-fn print_project(p: &ProjectConfig) {
-    println!("  id:          {}", p.id);
-    println!("  name:        {}", p.name);
-    println!("  path:        {}", p.path);
-    println!("  branch:      {}", p.branch);
-    println!("  command:     {}", p.command);
-    println!("  verify_mode: {}", p.verify_mode);
-    println!("  repository:  {}", display_or_dash(&p.repository));
-    println!("  deployment:  {}", p.preset_label());
-    println!("  triggers:    {}", p.triggers_label());
-    println!("  merges from: {}", p.merge_sources_label());
+fn print_project(p: &ProjectConfig, style: &Style) {
+    let label = |name: &str| format!("  {:<16}", style.dim(name));
+    println!("{}{}", label("id:"), style.cyan(&p.id));
+    println!("{}{}", label("name:"), p.name);
+    println!("{}{}", label("path:"), p.path);
+    if !p.working_dir.trim().is_empty() {
+        println!(
+            "{}{} {}",
+            label("workdir:"),
+            p.working_dir.trim(),
+            style.dim(&format!("({})", p.effective_working_dir().display()))
+        );
+    }
+    println!("{}{}", label("branch:"), p.branch);
+    let preview = config::deploy_command_preview(p);
+    for (idx, line) in preview.lines().enumerate() {
+        if idx == 0 {
+            println!("{}{}", label("command:"), line);
+        } else {
+            println!("  {:<16}{}", "", line);
+        }
+    }
+    println!("{}{}", label("verify_mode:"), p.verify_mode);
+    println!("{}{}", label("repository:"), display_or_dash(&p.repository));
+    if !p.github_key_id.trim().is_empty() {
+        println!("{}{}", label("github_key:"), p.github_key_id);
+    }
+    println!("{}{}", label("deployment:"), p.preset_label());
+    println!("{}{}", label("triggers:"), p.triggers_label());
+    println!("{}{}", label("merges from:"), p.merge_sources_label());
     // Read-only: commit status reporting is configured in the web admin UI,
     // like the access token it shares, but a CLI-only operator should still be
     // able to see whether it is on.
     println!(
-        "  commit status: {}",
+        "{}{}",
+        label("commit status:"),
         if p.status_reports {
             p.effective_status_context()
         } else {
@@ -604,9 +874,10 @@ fn print_project(p: &ProjectConfig) {
         }
     );
     if p.uses_compose() {
-        println!("  compose:     {}", p.compose_file);
+        println!("{}{}", label("compose:"), p.compose_file);
         println!(
-            "  profiles:    {}",
+            "{}{}",
+            label("profiles:"),
             if p.compose_profiles.is_empty() {
                 "-".to_string()
             } else {
@@ -615,22 +886,26 @@ fn print_project(p: &ProjectConfig) {
         );
     }
     if !p.env_file.trim().is_empty() {
-        println!("  env_file:    {}", p.env_file);
+        println!("{}{}", label("env_file:"), p.env_file);
     }
     if !p.compose_project.trim().is_empty() {
-        println!("  compose_project: {}", p.compose_project);
+        println!("{}{}", label("compose_project:"), p.compose_project);
     }
     // Only when relevant: a project without an Infisical source or without
     // stored secrets keeps the shorter display.
     if p.infisical.is_configured() {
-        println!("  infisical:   {}", infisical_source_summary(&p.infisical));
+        println!(
+            "{}{}",
+            label("infisical:"),
+            infisical_source_summary(&p.infisical)
+        );
     }
     let secret_count = secrets::env_for_project(&p.id).len();
     if secret_count > 0 {
-        println!("  secrets:     {secret_count}");
+        println!("{}{secret_count}", label("secrets:"));
     }
     if !p.branches.is_empty() {
-        println!("  extra branches:");
+        println!("{}", style.dim("  extra branches:"));
         for t in p.targets().iter().skip(1) {
             println!("    {}", target_summary(t));
         }
@@ -642,6 +917,9 @@ fn target_summary(t: &ProjectConfig) -> String {
     let mut parts = vec![format!("{:<14}", t.branch), t.preset_label().to_string()];
     if t.uses_compose() {
         parts.push(format!("compose={}", t.compose_file));
+    }
+    if !t.working_dir.trim().is_empty() {
+        parts.push(format!("workdir={}", t.working_dir.trim()));
     }
     if !t.env_file.trim().is_empty() {
         parts.push(format!("env={}", t.env_file));
@@ -695,15 +973,17 @@ fn apply_branch_key(t: &mut config::BranchTarget, key: &str, value: &str) -> Res
         "env_file" | "env-file" => t.env_file = value.trim().to_string(),
         "compose_project" | "compose-project" => t.compose_project = value.trim().to_string(),
         "merge_sources" | "merge-sources" => t.merge_sources = split_list(value),
+        "workdir" | "working_dir" | "working-dir" => t.working_dir = value.trim().to_string(),
         other => bail!(
             "unknown branch key '{other}'; use preset, command, compose_file, profiles, \
-             env_file, compose_project, or merge_sources"
+             env_file, compose_project, merge_sources, or workdir"
         ),
     }
     Ok(())
 }
 
 fn cmd_branch(action: BranchAction) -> Result<()> {
+    let style = Style::stdout();
     let mut cfg = config::load_config()?;
     match action {
         BranchAction::List { project } => {
@@ -711,8 +991,9 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 .get(&project)
                 .context(format!("unknown project id: {project}"))?;
             println!(
-                "{} (primary)",
-                target_summary(&p.target(&p.branch).unwrap_or_else(|| p.clone()))
+                "{} {}",
+                target_summary(&p.target(&p.branch).unwrap_or_else(|| p.clone())),
+                style.dim("(primary)")
             );
             for t in p.targets().iter().skip(1) {
                 println!("{}", target_summary(t));
@@ -728,6 +1009,7 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
             env_file,
             compose_project,
             profiles,
+            workdir,
         } => {
             let p = cfg
                 .get_mut(&project)
@@ -748,10 +1030,13 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
             if let Some(v) = compose_project {
                 t.compose_project = v;
             }
+            if let Some(v) = workdir {
+                t.working_dir = v.trim().to_string();
+            }
             t.compose_profiles = profiles;
             p.branches.push(t);
             p.validate()?;
-            println!("added branch to {project}");
+            println!("{} added branch '{branch}' to {project}", style.ok_tag());
         }
         BranchAction::Remove { project, branch } => {
             let p = cfg
@@ -771,7 +1056,10 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 );
             }
             p.validate()?;
-            println!("removed branch '{branch}' from {project}");
+            println!(
+                "{} removed branch '{branch}' from {project}",
+                style.ok_tag()
+            );
         }
         BranchAction::Set {
             project,
@@ -789,7 +1077,7 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 .with_context(|| format!("{project} has no extra branch '{branch}'"))?;
             apply_branch_key(t, &key, &value)?;
             p.validate()?;
-            println!("updated '{branch}' of {project}: {key}");
+            println!("{} updated '{branch}' of {project}: {key}", style.ok_tag());
         }
     }
     config::save_config(&cfg)?;
@@ -805,57 +1093,119 @@ fn display_or_dash(value: &str) -> &str {
 }
 
 fn cmd_status() -> Result<()> {
+    let style = Style::stdout();
     let cfg = config::load_config()?;
-    let port = parse_port(&cfg.listen_addr);
-    println!("listen address: {}", cfg.listen_addr);
-    match &cfg.cloudflare {
-        Some(tunnel) => println!("public URL: https://{}", tunnel.hostname),
-        None => println!("public URL: not configured"),
-    }
-    let running = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
-    if running {
-        println!("daemon: running (port {port})");
+    let hook_port = config::listen_port(&cfg.listen_addr);
+    let hook_running = is_listening(&cfg.listen_addr);
+    let web_port = config::listen_port(&cfg.web.listen_addr);
+    let web_running = cfg.web.enabled && is_listening(&cfg.web.listen_addr);
+
+    println!("{}", style.bold("webhookr status"));
+    println!(
+        "  {:<16} {} ({})",
+        style.dim("webhooks:"),
+        cfg.listen_addr,
+        if hook_running {
+            style.green(&format!("running on port {hook_port}"))
+        } else {
+            style.yellow("not running")
+        }
+    );
+    if cfg.web.enabled {
+        println!(
+            "  {:<16} http://{} ({})",
+            style.dim("web admin UI:"),
+            cfg.web.listen_addr,
+            if web_running {
+                style.green(&format!("running on port {web_port}"))
+            } else {
+                style.yellow("not running")
+            }
+        );
     } else {
-        println!("daemon: not running");
+        println!(
+            "  {:<16} {} {}",
+            style.dim("web admin UI:"),
+            style.dim("disabled"),
+            style.dim(&format!("(port {web_port} when enabled)"))
+        );
+    }
+    match cfg.domain.as_deref().and_then(config::domain_base_url) {
+        Some(base) => println!(
+            "  {:<16} {}",
+            style.dim("public domain:"),
+            style.cyan(&base)
+        ),
+        None => println!(
+            "  {:<16} {}",
+            style.dim("public domain:"),
+            style.dim("not configured — run 'webhookr domain set <domain>'")
+        ),
     }
 
     if cfg.projects.is_empty() {
-        println!("no projects configured");
+        println!();
+        println!(
+            "{}",
+            style.dim("no projects configured — run 'webhookr add' to create one")
+        );
         return Ok(());
     }
 
     for p in &cfg.projects {
         let last = state::latest_run(&p.id)
-            .map(|r| r.status)
-            .unwrap_or_else(|| "no runs".to_string());
+            .map(|r| format_status(&r.status, &style))
+            .unwrap_or_else(|| style.dim("no runs"));
+        let preview = config::deploy_command_preview(p)
+            .lines()
+            .collect::<Vec<_>>()
+            .join(" && ");
         println!();
-        println!("  {} ({})", p.name, p.id);
-        println!("    webhook:     {}", webhook_url(&cfg, &p.id));
-        println!("    branch:      {}", p.branch);
-        println!("    command:     {}", p.command);
-        println!("    verify_mode: {}", p.verify_mode);
-        println!("    last run:    {last}");
+        println!("  {} ({})", style.bold(&p.name), style.cyan(&p.id));
+        println!(
+            "    {:<13} {}",
+            style.dim("webhook:"),
+            style.cyan(&webhook_url(&cfg, &p.id))
+        );
+        println!("    {:<13} {}", style.dim("branch:"), p.branch);
+        if !p.working_dir.trim().is_empty() {
+            println!("    {:<13} {}", style.dim("workdir:"), p.working_dir.trim());
+        }
+        println!("    {:<13} {}", style.dim("command:"), preview);
+        println!("    {:<13} {last}", style.dim("last run:"));
+        println!(
+            "    {}",
+            style.dim(&format!(
+                "tip: run 'webhookr key {}' for webhook secret",
+                p.id
+            ))
+        );
     }
     Ok(())
 }
 
 fn cmd_list() -> Result<()> {
+    let style = Style::stdout();
     let cfg = config::load_config()?;
     if cfg.projects.is_empty() {
         println!("no projects configured");
         return Ok(());
     }
     println!(
-        "{:<20} {:<20} {:<12} {:<18} {:<10} LAST RUN",
-        "ID", "NAME", "BRANCH", "DEPLOYMENT", "VERIFY"
+        "{}",
+        style.bold(&format!(
+            "{:<20} {:<20} {:<12} {:<16} {:<8} LAST RUN",
+            "ID", "NAME", "BRANCH", "DEPLOYMENT", "VERIFY"
+        ))
     );
     for p in &cfg.projects {
         let last = state::latest_run(&p.id)
-            .map(|r| r.status)
-            .unwrap_or_else(|| "-".to_string());
+            .map(|r| format_status(&r.status, &style))
+            .unwrap_or_else(|| style.dim("-"));
+        let id_col = style.cyan(&format!("{:<20}", p.id));
         println!(
-            "{:<20} {:<20} {:<12} {:<18} {:<10} {}",
-            p.id,
+            "{} {:<20} {:<12} {:<16} {:<8} {}",
+            id_col,
             p.name,
             p.branch,
             p.preset_label(),
@@ -863,7 +1213,88 @@ fn cmd_list() -> Result<()> {
             last
         );
     }
+    if io::stdout().is_terminal() {
+        println!();
+        println!(
+            "{}",
+            style.dim("tips: webhookr show <id> | webhookr key <id> | webhookr run <id>")
+        );
+    }
     Ok(())
+}
+
+fn cmd_show(target: Option<String>, id: Option<String>) -> Result<()> {
+    let style = Style::stdout();
+    let id = resolve_id(target, id)?;
+    let cfg = config::load_config()?;
+    let p = cfg.get(&id).context(format!("unknown project id: {id}"))?;
+
+    println!("{} ({})", style.bold(&p.name), style.cyan(&p.id));
+    println!(
+        "  {:<16}{}",
+        style.dim("webhook:"),
+        style.cyan(&webhook_url(&cfg, &p.id))
+    );
+    print_project(p, &style);
+
+    let runs: Vec<state::RunRecord> = state::load_runs()
+        .into_iter()
+        .filter(|r| r.project_id == p.id)
+        .take(5)
+        .collect();
+    println!();
+    println!("{}", style.bold("recent runs:"));
+    if runs.is_empty() {
+        println!("  {}", style.dim("(no runs yet)"));
+    } else {
+        for r in &runs {
+            let branch = r
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .unwrap_or(p.branch.as_str());
+            let commit = r
+                .commit
+                .as_deref()
+                .map(short_sha)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "  {:<10} {}  branch {:<12} commit {:<8} {}  {}",
+                format_status(&r.status, &style),
+                style.cyan(&short_sha(&r.id)),
+                branch,
+                commit,
+                format_duration(r.duration_ms),
+                style.dim(&r.started_at),
+            );
+        }
+    }
+
+    println!();
+    println!(
+        "{}",
+        style.dim(&format!(
+            "tip: run 'webhookr key {}' to reveal the webhook secret / deploy key",
+            p.id
+        ))
+    );
+    Ok(())
+}
+
+/// Parse an interactive preset choice (`1`-`4` or preset id); blank selects `default`.
+fn parse_preset_choice(input: &str, default_preset: &str) -> Result<String> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default_preset.to_string()),
+        "1" | "compose_build" | "compose-build" => Ok("compose_build".to_string()),
+        "2" | "compose_pull" | "compose-pull" => Ok("compose_pull".to_string()),
+        "3" | "compose_up" | "compose-up" => Ok("compose_up".to_string()),
+        "4" | "custom" => Ok("custom".to_string()),
+        other => bail!(
+            "unknown preset '{other}'; pick 1-4 or compose_build, compose_pull, compose_up, custom"
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,35 +1302,159 @@ fn cmd_add(
     name: Option<String>,
     id: Option<String>,
     path: Option<String>,
-    branch: String,
+    branch: Option<String>,
     command: Option<String>,
     verify_mode: String,
-    repository: String,
-    preset: String,
-    compose_file: String,
+    repository: Option<String>,
+    preset: Option<String>,
+    compose_file: Option<String>,
     compose_profiles: Vec<String>,
     trigger_events: Vec<String>,
     merge_sources: Vec<String>,
     env_file: String,
     compose_project: String,
+    workdir: Option<String>,
+    github_key: Option<String>,
 ) -> Result<()> {
-    let name = required(name, "name")?;
-    let path = required(path, "path")?;
-    let command = if preset == "custom" {
-        required(command, "command")?
-    } else {
-        command.unwrap_or_default()
-    };
-    let id = match id {
-        Some(i) if !i.trim().is_empty() => i,
-        _ => {
-            let raw = prompt("id (blank to derive from name)")?;
-            if raw.trim().is_empty() {
-                slugify(&name)
+    let style = Style::stdout();
+    let interactive = io::stdin().is_terminal();
+    let needs_command = preset.as_deref().is_none_or(|p| p == "custom")
+        && command.as_deref().is_none_or(|c| c.trim().is_empty());
+    let guided = interactive
+        && (path.as_deref().is_none_or(|p| p.trim().is_empty())
+            || name.as_deref().is_none_or(|n| n.trim().is_empty())
+            || needs_command);
+
+    // 1. Resolve path first so we can auto-detect git repo, branch, and compose file.
+    let path = match path {
+        Some(p) if !p.trim().is_empty() => expand_dot_path(&p)?,
+        _ if interactive => {
+            let cwd = canonical_cwd()?;
+            let entered = prompt_default("path", &cwd)?;
+            if entered.trim().is_empty() || entered.trim() == "." {
+                cwd
             } else {
-                raw
+                expand_dot_path(&entered)?
             }
         }
+        _ => bail!("--path is required when stdin is not a terminal"),
+    };
+
+    let detected = util::detect_git_folder(Path::new(&path));
+    if repository.is_none() {
+        if let Some(ref repo) = detected.repository {
+            println!("{} detected source: {}", style.ok_tag(), style.cyan(repo));
+        }
+    }
+    if compose_file.is_none() {
+        if let Some(ref cf) = detected.compose_file {
+            println!(
+                "{} detected compose file: {}",
+                style.ok_tag(),
+                style.cyan(cf)
+            );
+        }
+    }
+
+    // 2. Resolve name (defaulting to folder basename).
+    let folder_name = Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let name = match name {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ if interactive => {
+            let entered = prompt_default("name", &folder_name)?;
+            if entered.trim().is_empty() {
+                bail!("project name is required");
+            }
+            entered.trim().to_string()
+        }
+        _ if !folder_name.is_empty() => folder_name,
+        _ => bail!("--name is required when stdin is not a terminal"),
+    };
+
+    // 3. Resolve id (defaulting to slugified name).
+    let derived_id = slugify(&name);
+    let id = match id {
+        Some(i) if !i.trim().is_empty() => i.trim().to_string(),
+        _ if guided => {
+            let entered = prompt_default("id", &derived_id)?;
+            if entered.trim().is_empty() {
+                derived_id
+            } else {
+                entered.trim().to_string()
+            }
+        }
+        _ => derived_id,
+    };
+
+    // 4. Resolve repository and branch from detected git metadata when omitted.
+    let repository = repository
+        .map(|r| r.trim().to_string())
+        .or(detected.repository)
+        .unwrap_or_default();
+
+    let default_branch = detected.branch.unwrap_or_else(|| "main".to_string());
+    let branch = match branch {
+        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ if guided => prompt_default("branch", &default_branch)?,
+        _ => default_branch,
+    };
+
+    // 5. Working dir (guided flow only when omitted).
+    let working_dir = match workdir {
+        Some(w) => w.trim().to_string(),
+        None if guided => prompt("working dir (relative subdir or path, blank = project root)")?
+            .trim()
+            .to_string(),
+        None => String::new(),
+    };
+
+    // 6. Compose file & preset.
+    let compose_file = compose_file
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .or_else(|| detected.compose_file.clone())
+        .unwrap_or_else(|| "compose.yaml".to_string());
+
+    let preset = match preset
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        Some(p) => p,
+        None if command.as_deref().is_some_and(|c| !c.trim().is_empty()) => "custom".to_string(),
+        None if guided => {
+            let default_preset = if detected.compose_file.is_some() {
+                "compose_build"
+            } else {
+                "custom"
+            };
+            println!(
+                "  {}",
+                style.dim("1) compose_build  2) compose_pull  3) compose_up  4) custom")
+            );
+            let choice = prompt_default("preset", default_preset)?;
+            parse_preset_choice(&choice, default_preset)?
+        }
+        None => "custom".to_string(),
+    };
+
+    let command = if preset == "custom" {
+        match command {
+            Some(c) if !c.trim().is_empty() => c,
+            _ if interactive => {
+                let entered = prompt("command")?;
+                if entered.trim().is_empty() {
+                    bail!("custom deployment command is required");
+                }
+                entered
+            }
+            _ => bail!("--command is required for the custom preset"),
+        }
+    } else {
+        command.unwrap_or_default()
     };
 
     let secret = util::generate_secret();
@@ -912,27 +1467,57 @@ fn cmd_add(
     project.merge_sources = merge_sources;
     project.env_file = env_file;
     project.compose_project = compose_project;
+    project.working_dir = working_dir;
+    if let Some(key_id) = github_key {
+        project.github_key_id = key_id.trim().to_string();
+    }
     project.validate()?;
 
     let mut cfg = config::load_config()?;
-    let listen_addr = cfg.listen_addr.clone();
+    if !project.github_key_id.is_empty() && cfg.github_key(&project).is_none() {
+        println!(
+            "{} github key '{}' is not configured yet (see 'webhookr github-key list')",
+            style.warn_tag(),
+            project.github_key_id
+        );
+    }
     cfg.upsert(project.clone());
     config::save_config(&cfg)?;
 
-    println!("created project:");
-    print_project(&project);
-    println!("  secret:      {}", project.secret);
-    let public_url = match cfg.cloudflare.as_ref() {
-        Some(tunnel) => format!("https://{}/hooks/{}", tunnel.hostname, project.id),
-        None => format!("http://{listen_addr}/hooks/{}", project.id),
-    };
-    println!("  webhook:     {public_url}");
+    let hook_url = webhook_url(&cfg, &project.id);
+    println!();
+    println!(
+        "{} created project {} ({})",
+        style.ok_tag(),
+        style.bold(&project.name),
+        style.cyan(&project.id)
+    );
+    print_project(&project, &style);
+    println!();
+    println!(
+        "  {:<16}{}",
+        style.dim("webhook URL:"),
+        style.cyan(&hook_url)
+    );
+    println!(
+        "  {:<16}{}",
+        style.dim("deploy key:"),
+        style.bold(&project.secret)
+    );
+    println!(
+        "{}",
+        style.dim(&format!(
+            "tip: run 'webhookr key {}' anytime to show or rotate this key",
+            project.id
+        ))
+    );
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_edit(
-    id: String,
+    target: Option<String>,
+    id: Option<String>,
     name: Option<String>,
     path: Option<String>,
     branch: Option<String>,
@@ -946,7 +1531,11 @@ fn cmd_edit(
     merge_sources: Vec<String>,
     env_file: Option<String>,
     compose_project: Option<String>,
+    workdir: Option<String>,
+    github_key: Option<String>,
 ) -> Result<()> {
+    let style = Style::stdout();
+    let id = resolve_id(target, id)?;
     let mut cfg = config::load_config()?;
     {
         let p = cfg
@@ -956,7 +1545,7 @@ fn cmd_edit(
             p.name = v;
         }
         if let Some(v) = path {
-            p.path = v;
+            p.path = expand_dot_path(&v)?;
         }
         if let Some(v) = branch {
             p.branch = v;
@@ -991,16 +1580,25 @@ fn cmd_edit(
         if let Some(v) = compose_project {
             p.compose_project = v;
         }
+        if let Some(v) = workdir {
+            p.working_dir = v.trim().to_string();
+        }
+        if let Some(v) = github_key {
+            p.github_key_id = v.trim().to_string();
+        }
         p.validate()?;
     }
     config::save_config(&cfg)?;
 
-    println!("updated project:");
-    print_project(cfg.get(&id).expect("project exists"));
+    let p = cfg.get(&id).expect("project exists");
+    println!("{} updated project {}:", style.ok_tag(), style.cyan(&p.id));
+    print_project(p, &style);
     Ok(())
 }
 
-fn cmd_remove(id: String, yes: bool) -> Result<()> {
+fn cmd_remove(target: Option<String>, id: Option<String>, yes: bool) -> Result<()> {
+    let style = Style::stdout();
+    let id = resolve_id(target, id)?;
     let mut cfg = config::load_config()?;
     let p = cfg
         .remove(&id)
@@ -1026,16 +1624,56 @@ fn cmd_remove(id: String, yes: bool) -> Result<()> {
     }) {
         eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
     }
-    println!("removed project: {} ({})", p.name, p.id);
+    println!(
+        "{} removed project: {} ({})",
+        style.ok_tag(),
+        p.name,
+        style.cyan(&p.id)
+    );
     Ok(())
 }
 
-fn cmd_key(id: String, rotate: bool) -> Result<()> {
+/// Interactive picker when `webhookr key` is called with no id on a TTY.
+fn pick_project_for_key(cfg: &config::AppConfig, style: &Style) -> Result<String> {
+    if cfg.projects.is_empty() {
+        bail!("no projects configured; run 'webhookr add' first");
+    }
+    if cfg.projects.len() == 1 {
+        return Ok(cfg.projects[0].id.clone());
+    }
+    println!("{}", style.bold("select a project:"));
+    for (idx, p) in cfg.projects.iter().enumerate() {
+        println!("  {}) {} ({})", idx + 1, style.cyan(&p.id), p.name);
+    }
+    let choice = prompt(&format!("project [1-{}]", cfg.projects.len()))?;
+    let trimmed = choice.trim();
+    if let Ok(num) = trimmed.parse::<usize>() {
+        if let Some(p) = num.checked_sub(1).and_then(|i| cfg.projects.get(i)) {
+            return Ok(p.id.clone());
+        }
+    }
+    if let Some(p) = cfg.get(trimmed) {
+        return Ok(p.id.clone());
+    }
+    bail!("invalid selection '{trimmed}'");
+}
+
+fn cmd_key(target: Option<String>, id: Option<String>, rotate: bool) -> Result<()> {
+    let style = Style::stdout();
+    let has_pos = target.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_flag = id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let resolved_id = if !has_pos && !has_flag && io::stdin().is_terminal() {
+        let cfg = config::load_config()?;
+        pick_project_for_key(&cfg, &style)?
+    } else {
+        resolve_id(target, id)?
+    };
+
     let mut cfg = config::load_config()?;
     {
         let p = cfg
-            .get_mut(&id)
-            .context(format!("unknown project id: {id}"))?;
+            .get_mut(&resolved_id)
+            .context(format!("unknown project id: {resolved_id}"))?;
         if rotate {
             p.secret = util::generate_secret();
         }
@@ -1044,18 +1682,77 @@ fn cmd_key(id: String, rotate: bool) -> Result<()> {
         config::save_config(&cfg)?;
     }
 
-    let p = cfg.get(&id).expect("project exists");
-    println!("secret:  {}", p.secret);
-    println!("webhook: {}", webhook_url(&cfg, &p.id));
+    let p = cfg.get(&resolved_id).expect("project exists");
+    let url = webhook_url(&cfg, &p.id);
+    if rotate {
+        println!(
+            "{} rotated deploy key for {} ({})",
+            style.ok_tag(),
+            style.bold(&p.name),
+            style.cyan(&p.id)
+        );
+    } else {
+        println!("{} ({})", style.bold(&p.name), style.cyan(&p.id));
+    }
+    println!("  {:<14} {}", style.dim("webhook URL:"), style.cyan(&url));
+    println!(
+        "  {:<14} {}",
+        style.dim("deploy key:"),
+        style.bold(&p.secret)
+    );
+    println!("  {:<14} {}", style.dim("verify mode:"), p.verify_mode);
+    println!();
+    if p.verify_mode == "github" {
+        println!(
+            "{}",
+            style.dim("GitHub -> Settings -> Webhooks -> Add webhook:")
+        );
+        println!("  {:<14} {}", style.dim("Payload URL:"), style.cyan(&url));
+        println!("  {:<14} application/json", style.dim("Content type:"));
+        println!("  {:<14} {}", style.dim("Secret:"), style.bold(&p.secret));
+    } else {
+        println!("{}", style.dim("trigger via curl:"));
+        println!("  curl -X POST -H \"X-Webhookr-Key: {}\" {}", p.secret, url);
+    }
+    if cfg.domain.is_none() && cfg.web.hostname.is_none() {
+        println!();
+        println!(
+            "{}",
+            style.dim(
+                "tip: set your domain with 'webhookr domain set <your-domain>' so webhook URLs use it"
+            )
+        );
+    }
     Ok(())
 }
 
-fn cmd_logs(id: String, lines: usize) -> Result<()> {
+fn cmd_logs(target: Option<String>, id: Option<String>, lines: usize) -> Result<()> {
+    let style = Style::stdout();
+    let id = resolve_id(target, id)?;
     let run = state::latest_run(&id);
     let Some(run) = run else {
         println!("no runs yet");
         return Ok(());
     };
+
+    let mut header = vec![
+        format!("run {}", style.cyan(&short_sha(&run.id))),
+        format_status(&run.status, &style),
+    ];
+    if let Some(ref b) = run.branch {
+        if !b.trim().is_empty() {
+            header.push(format!("branch {}", b.trim()));
+        }
+    }
+    if let Some(ref c) = run.commit {
+        let short = short_sha(c);
+        if !short.is_empty() {
+            header.push(format!("commit {short}"));
+        }
+    }
+    header.push(format_duration(run.duration_ms));
+    println!("{}", header.join(&style.dim(" · ")));
+    println!("{}", style.dim("---"));
 
     let log = state::read_run_log(&run.id);
     let all_lines: Vec<&str> = log.lines().collect();
@@ -1066,7 +1763,13 @@ fn cmd_logs(id: String, lines: usize) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_run(id: String, no_pull: bool, branch: Option<String>) -> Result<()> {
+async fn cmd_run(
+    target: Option<String>,
+    id: Option<String>,
+    no_pull: bool,
+    branch: Option<String>,
+) -> Result<()> {
+    let id = resolve_id(target, id)?;
     let cfg = config::load_config()?;
     let p = cfg.get(&id).context(format!("unknown project id: {id}"))?;
     let p = &resolve_target(p, branch.as_deref())?;
@@ -1349,69 +2052,235 @@ async fn cmd_update(check: bool) -> Result<()> {
 }
 
 fn print_run_result(record: state::RunRecord) {
+    let style = Style::stdout();
     if record.status == "success" {
-        println!("[ok] success: {}", record.message);
+        println!("{} success: {}", style.ok_tag(), record.message);
     } else {
-        println!("[!!] failed: {}", record.message);
+        println!("{} failed: {}", style.err_tag(), record.message);
     }
-    println!("log: {}", state::run_log_path(&record.id).display());
+    println!(
+        "{} {}",
+        style.dim("log:"),
+        state::run_log_path(&record.id).display()
+    );
+}
+
+fn cmd_domain(action: DomainAction) -> Result<()> {
+    let style = Style::stdout();
+    match action {
+        DomainAction::Show => {
+            let cfg = config::load_config()?;
+            match cfg.domain.as_deref() {
+                Some(domain) => {
+                    println!("{} {}", style.dim("domain:"), style.bold(domain));
+                    if let Some(base) = config::domain_base_url(domain) {
+                        println!("{} {}", style.dim("base URL:"), style.cyan(&base));
+                    }
+                }
+                None => {
+                    println!("{} {}", style.dim("domain:"), style.dim("(not configured)"));
+                    println!(
+                        "{}",
+                        style.dim("tip: set one with 'webhookr domain set <your-domain>'")
+                    );
+                }
+            }
+            if let Some(hostname) = cfg
+                .web
+                .hostname
+                .as_deref()
+                .and_then(config::domain_base_url)
+            {
+                println!("{} {}", style.dim("admin UI:"), style.cyan(&hostname));
+            }
+            if !cfg.projects.is_empty() {
+                println!();
+                println!("{}", style.bold("webhook URLs:"));
+                for p in &cfg.projects {
+                    println!(
+                        "  {:<20} {}",
+                        style.cyan(&p.id),
+                        style.cyan(&webhook_url(&cfg, &p.id))
+                    );
+                }
+            }
+        }
+        DomainAction::Set { domain } => {
+            let normalized = config::validate_domain(&domain)?;
+            let cfg = config::update_config(|cfg| {
+                cfg.domain = normalized.clone();
+                Ok(cfg.clone())
+            })?;
+            match normalized {
+                Some(ref d) => {
+                    println!("{} domain set to {}", style.ok_tag(), style.bold(d));
+                    if let Some(base) = config::domain_base_url(d) {
+                        println!("  {:<12} {}", style.dim("base URL:"), style.cyan(&base));
+                    }
+                    if !cfg.projects.is_empty() {
+                        println!();
+                        println!("{}", style.bold("updated webhook URLs:"));
+                        for p in &cfg.projects {
+                            println!(
+                                "  {:<20} {}",
+                                style.cyan(&p.id),
+                                style.cyan(&webhook_url(&cfg, &p.id))
+                            );
+                        }
+                    }
+                }
+                None => {
+                    println!("{} public domain cleared", style.ok_tag());
+                }
+            }
+        }
+        DomainAction::Clear => {
+            config::update_config(|cfg| {
+                cfg.domain = None;
+                Ok(())
+            })?;
+            println!("{} public domain cleared", style.ok_tag());
+        }
+    }
+    Ok(())
 }
 
 fn cmd_web(action: WebAction) -> Result<()> {
+    let style = Style::stdout();
     match action {
-        WebAction::Enable { addr, hostname } => {
-            config::update_config(|cfg| {
-                cfg.web.enabled = true;
-                cfg.web.listen_addr = addr.clone();
-                if let Some(hostname) = &hostname {
-                    cfg.web.hostname = Some(hostname.clone());
+        WebAction::Enable {
+            addr,
+            port,
+            hostname,
+        } => {
+            if port == Some(0) {
+                bail!("invalid port 0 (use 1-65535)");
+            }
+            let validated_hostname = match &hostname {
+                Some(h) => Some(config::validate_domain(h)?),
+                None => None,
+            };
+            let (listen_addr, effective_hostname) = config::update_config(|cfg| {
+                let mut target = addr.unwrap_or_else(|| {
+                    if cfg.web.listen_addr.trim().is_empty() {
+                        "127.0.0.1:9001".to_string()
+                    } else {
+                        cfg.web.listen_addr.clone()
+                    }
+                });
+                if let Some(p) = port {
+                    target = config::replace_addr_port(&target, p);
                 }
-                cfg.web.validate(&cfg.listen_addr)
+                cfg.web.enabled = true;
+                cfg.web.listen_addr = target.clone();
+                if let Some(next_host) = &validated_hostname {
+                    cfg.web.hostname = next_host.clone();
+                }
+                cfg.web.validate(&cfg.listen_addr)?;
+                Ok((target, cfg.web.hostname.clone()))
             })?;
 
-            println!("web admin UI enabled on http://{addr}");
-            if let Some(hostname) = &hostname {
-                println!("public hostname: https://{hostname}");
-                println!("run 'webhookr cloudflare --hostname <webhook-host> --admin-hostname {hostname}' to route it");
+            println!(
+                "{} web admin UI enabled on {}",
+                style.ok_tag(),
+                style.cyan(&format!("http://{listen_addr}"))
+            );
+            if let Some(base) = effective_hostname
+                .as_deref()
+                .and_then(config::domain_base_url)
+            {
+                println!("  {:<16} {}", style.dim("public URL:"), style.cyan(&base));
             }
             println!();
-            println!("!! The admin UI has NO authentication. Anyone who can reach it can set a");
-            println!("   project's deploy command and run it as this user. Put Cloudflare Access");
-            println!("   (or equivalent) in front of it before exposing it.");
+            println!(
+                "{} The admin UI has NO authentication. Anyone who can reach it can set a",
+                style.warn_tag()
+            );
+            println!("   project's deploy command and run it as this user. Put a reverse proxy");
+            println!("   with authentication in front of it before exposing it.");
             println!();
-            println!("restart 'webhookr serve' to start the UI");
+            println!("{}", style.dim("restart 'webhookr serve' to start the UI"));
+        }
+        WebAction::Port { port } => {
+            let (next_addr, enabled) = config::update_config(|cfg| {
+                let next = config::parse_port_or_addr(&port, &cfg.web.listen_addr)?;
+                cfg.web.listen_addr = next.clone();
+                cfg.web.validate(&cfg.listen_addr)?;
+                Ok((next, cfg.web.enabled))
+            })?;
+            println!(
+                "{} web admin UI address set to {}",
+                style.ok_tag(),
+                style.cyan(&format!("http://{next_addr}"))
+            );
+            if !enabled {
+                println!(
+                    "{}",
+                    style.dim("note: web admin UI is currently disabled (run 'webhookr web enable' to turn it on)")
+                );
+            }
+            println!(
+                "{}",
+                style.dim("restart 'webhookr serve' to apply the new port")
+            );
         }
         WebAction::Disable => {
             config::update_config(|cfg| {
                 cfg.web.enabled = false;
                 Ok(())
             })?;
-            println!("web admin UI disabled; restart 'webhookr serve' to stop it");
+            println!(
+                "{} web admin UI disabled; restart 'webhookr serve' to stop it",
+                style.ok_tag()
+            );
         }
         WebAction::Status => {
             let cfg = config::load_config()?;
+            let web_port = config::listen_port(&cfg.web.listen_addr);
+            let running = cfg.web.enabled && is_listening(&cfg.web.listen_addr);
             if cfg.web.enabled {
-                println!("web admin UI: enabled on http://{}", cfg.web.listen_addr);
+                println!(
+                    "{:<16} {} on {} (port {web_port}, {})",
+                    style.dim("web admin UI:"),
+                    style.green("enabled"),
+                    style.cyan(&format!("http://{}", cfg.web.listen_addr)),
+                    if running {
+                        style.green("running")
+                    } else {
+                        style.yellow("not running")
+                    }
+                );
             } else {
-                println!("web admin UI: disabled");
+                println!(
+                    "{:<16} {} (configured: {}, port {web_port})",
+                    style.dim("web admin UI:"),
+                    style.dim("disabled"),
+                    cfg.web.listen_addr
+                );
+            }
+            match cfg.domain.as_deref().and_then(config::domain_base_url) {
+                Some(base) => println!("{:<16} {}", style.dim("public domain:"), style.cyan(&base)),
+                None => println!(
+                    "{:<16} {}",
+                    style.dim("public domain:"),
+                    style.dim("(none)")
+                ),
             }
             match cfg
-                .cloudflare
-                .as_ref()
-                .and_then(|tunnel| tunnel.admin_hostname.as_deref())
-                .or(cfg.web.hostname.as_deref())
+                .web
+                .hostname
+                .as_deref()
+                .and_then(config::domain_base_url)
             {
-                Some(hostname) => println!("public hostname: https://{hostname}"),
-                None => println!("public hostname: (none)"),
-            }
-            println!(
-                "access header required: {}",
-                if cfg.web.require_access_header {
-                    "yes"
-                } else {
-                    "no"
+                Some(base) => {
+                    println!("{:<16} {}", style.dim("admin hostname:"), style.cyan(&base))
                 }
-            );
+                None => println!(
+                    "{:<16} {}",
+                    style.dim("admin hostname:"),
+                    style.dim("(none)")
+                ),
+            }
         }
     }
     Ok(())
@@ -1433,33 +2302,6 @@ async fn cmd_version(offline: bool) -> Result<()> {
         // running build is still reported, which is the part that matters.
         Err(error) => println!("published: could not check ({error:#})"),
     }
-    Ok(())
-}
-
-fn cmd_cloudflare(
-    api_token: String,
-    hostname: Option<String>,
-    admin_hostname: Option<String>,
-) -> Result<()> {
-    let mut cfg = config::load_config()?;
-    // Fall back to the hostname already recorded for the admin UI, so a plain
-    // re-run does not silently drop the admin ingress rule.
-    let admin = admin_hostname.or_else(|| cfg.web.hostname.clone());
-    let provisioned =
-        cloudflare::provision(&api_token, hostname.as_deref(), admin.as_deref(), &cfg)?;
-    let public_hostname = provisioned.config.hostname.clone();
-    let admin_public = provisioned.config.admin_hostname.clone();
-    cfg.web.hostname = admin_public.clone();
-    cloudflare::save(provisioned, &mut cfg)?;
-
-    if !public_hostname.is_empty() {
-        println!("Cloudflare Tunnel configured: https://{public_hostname}");
-    }
-    if let Some(admin_public) = &admin_public {
-        println!("admin UI: https://{admin_public}");
-        println!("!! add a Cloudflare Access policy on that hostname — the UI has no login");
-    }
-    println!("restart 'webhookr serve' to start the connector");
     Ok(())
 }
 
@@ -1846,6 +2688,195 @@ async fn cmd_infisical_test(id: String) -> Result<()> {
     Ok(())
 }
 
+// ---- Shared GitHub keys (webhookr github-key ...) ----
+
+async fn cmd_github_key(action: GithubKeyAction) -> Result<()> {
+    match action {
+        GithubKeyAction::List => cmd_github_key_list(),
+        GithubKeyAction::Add {
+            id,
+            label,
+            host,
+            token,
+        } => cmd_github_key_add(id, label, host, token).await,
+        GithubKeyAction::Remove { target, id } => cmd_github_key_remove(target, id),
+        GithubKeyAction::Test { target, id } => cmd_github_key_test(target, id).await,
+    }
+}
+
+fn projects_using_github_key(cfg: &config::AppConfig, key_id: &str) -> Vec<String> {
+    cfg.projects
+        .iter()
+        .filter(|p| p.github_key_id.trim() == key_id)
+        .map(|p| p.id.clone())
+        .collect()
+}
+
+fn cmd_github_key_list() -> Result<()> {
+    let style = Style::stdout();
+    let cfg = config::load_config()?;
+    if cfg.github_keys.is_empty() {
+        println!("no GitHub keys configured");
+        return Ok(());
+    }
+    println!(
+        "{}",
+        style.bold(&format!(
+            "{:<18} {:<20} {:<24} USED BY",
+            "ID", "LABEL", "HOST"
+        ))
+    );
+    for key in &cfg.github_keys {
+        let users = projects_using_github_key(&cfg, &key.id).join(", ");
+        let id_col = style.cyan(&format!("{:<18}", key.id));
+        println!(
+            "{} {:<20} {:<24} {}",
+            id_col,
+            display_or_dash(&key.label),
+            display_or_dash(&key.host),
+            display_or_dash(&users)
+        );
+    }
+    Ok(())
+}
+
+fn unique_github_key_id(base: &str, existing: &[config::GithubKey]) -> String {
+    let clean = slugify(base);
+    let stem = if clean.is_empty() {
+        "github".to_string()
+    } else {
+        clean
+    };
+    if !existing.iter().any(|k| k.id == stem) {
+        return stem;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{stem}-{n}");
+        if !existing.iter().any(|k| k.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+async fn cmd_github_key_add(
+    id: Option<String>,
+    label: Option<String>,
+    host: Option<String>,
+    token: Option<String>,
+) -> Result<()> {
+    let style = Style::stdout();
+    let host = host
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "github.com".to_string());
+
+    let raw_token = match token {
+        Some(t) => t,
+        None if io::stdin().is_terminal() => prompt("token")?,
+        None => read_stdin_value()?,
+    };
+    let token = raw_token.trim().to_string();
+    if token.is_empty() {
+        bail!("GitHub token is required");
+    }
+
+    let explicit_label = label
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty());
+    let explicit_id = id.map(|i| i.trim().to_string()).filter(|i| !i.is_empty());
+
+    let probed_login = if explicit_label.is_none() {
+        github::whoami(&token, &host).await.ok()
+    } else {
+        None
+    };
+
+    let derived_label = explicit_label
+        .or(probed_login)
+        .or_else(|| explicit_id.clone())
+        .unwrap_or_else(|| "github".to_string());
+
+    let saved = config::update_config(|cfg| {
+        let resolved_id = match &explicit_id {
+            Some(i) => {
+                if !i
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    bail!("github key id must contain only a-z, 0-9, '-', '_'");
+                }
+                i.clone()
+            }
+            None => unique_github_key_id(&derived_label, &cfg.github_keys),
+        };
+        let key = config::GithubKey {
+            id: resolved_id,
+            label: derived_label.clone(),
+            host: host.clone(),
+            token: token.clone(),
+        };
+        cfg.upsert_key(key.clone());
+        Ok(key)
+    })?;
+
+    println!(
+        "{} stored GitHub key {} (label: {}, host: {})",
+        style.ok_tag(),
+        style.cyan(&saved.id),
+        saved.label,
+        saved.host
+    );
+    Ok(())
+}
+
+fn cmd_github_key_remove(target: Option<String>, id: Option<String>) -> Result<()> {
+    let style = Style::stdout();
+    let id = resolve_id(target, id)?;
+    let mut cfg = config::load_config()?;
+    let users = projects_using_github_key(&cfg, &id);
+    if !users.is_empty() {
+        bail!(
+            "github key '{}' is still used by: {}; unlink those projects first (`webhookr edit <id> --github-key \"\"`)",
+            id,
+            users.join(", ")
+        );
+    }
+    if cfg.remove_key(&id).is_none() {
+        bail!("unknown github key: {id}");
+    }
+    config::save_config(&cfg)?;
+    println!("{} removed github key: {}", style.ok_tag(), style.cyan(&id));
+    Ok(())
+}
+
+async fn cmd_github_key_test(target: Option<String>, id: Option<String>) -> Result<()> {
+    let style = Style::stdout();
+    let id = resolve_id(target, id)?;
+    let key = {
+        let cfg = config::load_config()?;
+        cfg.github_keys
+            .iter()
+            .find(|k| k.id == id)
+            .with_context(|| format!("unknown github key: {id}"))?
+            .clone()
+    };
+    let host = if key.host.trim().is_empty() {
+        "github.com"
+    } else {
+        key.host.trim()
+    };
+    let login = github::whoami(&key.token, host).await?;
+    println!(
+        "{} authenticated as {} on {}",
+        style.ok_tag(),
+        style.bold(&login),
+        host
+    );
+    Ok(())
+}
+
 use crate::config::webhook_url;
 
 #[cfg(test)]
@@ -1860,14 +2891,106 @@ mod tests {
         apply_branch_key(&mut t, "env-file", ".env.sandbox").unwrap();
         apply_branch_key(&mut t, "profiles", "a, b,,").unwrap();
         apply_branch_key(&mut t, "merge_sources", "feat/x").unwrap();
+        apply_branch_key(&mut t, "workdir", "apps/web").unwrap();
         assert_eq!(t.deploy_preset, "compose_up");
         assert_eq!(t.compose_file, "docker-compose.sandbox.yml");
         assert_eq!(t.env_file, ".env.sandbox");
         assert_eq!(t.compose_profiles, vec!["a", "b"]);
         assert_eq!(t.merge_sources, vec!["feat/x"]);
+        assert_eq!(t.working_dir, "apps/web");
+        apply_branch_key(&mut t, "working_dir", "services/api").unwrap();
+        assert_eq!(t.working_dir, "services/api");
+        apply_branch_key(&mut t, "working-dir", "").unwrap();
+        assert!(t.working_dir.is_empty());
         apply_branch_key(&mut t, "profiles", "").unwrap();
         assert!(t.compose_profiles.is_empty());
         assert!(apply_branch_key(&mut t, "nope", "x").is_err());
+    }
+
+    #[test]
+    fn target_summary_includes_workdir_when_set() {
+        let mut p = ProjectConfig::new(
+            "app".into(),
+            "App".into(),
+            "/tmp/app".into(),
+            "main".into(),
+            "true".into(),
+            "s".into(),
+            "github".into(),
+        );
+        assert!(!target_summary(&p).contains("workdir="));
+        p.working_dir = "sub/dir".into();
+        assert!(target_summary(&p).contains("workdir=sub/dir"));
+    }
+
+    #[test]
+    fn resolve_id_handles_positional_and_flag() {
+        assert_eq!(resolve_id(Some("app".into()), None).unwrap(), "app");
+        assert_eq!(resolve_id(None, Some("app".into())).unwrap(), "app");
+        assert_eq!(
+            resolve_id(Some(" app ".into()), Some("app".into())).unwrap(),
+            "app"
+        );
+        assert!(resolve_id(Some("a".into()), Some("b".into())).is_err());
+        assert!(resolve_id(None, None).is_err());
+        assert!(resolve_id(Some("   ".into()), None).is_err());
+        assert!(resolve_id(None, Some("".into())).is_err());
+    }
+
+    #[test]
+    fn style_plain_and_color_formatting() {
+        let plain = Style { color: false };
+        assert_eq!(plain.ok_tag(), "[ok]");
+        assert_eq!(plain.err_tag(), "[!!]");
+        assert_eq!(plain.warn_tag(), "[>>]");
+        assert_eq!(plain.bold("hi"), "hi");
+        assert_eq!(plain.cyan("url"), "url");
+        assert_eq!(plain.dim("hint"), "hint");
+
+        let rich = Style { color: true };
+        assert!(rich.bold("hi").contains("\x1b[1mhi\x1b[0m"));
+        assert!(rich.cyan("url").contains("\x1b[36murl\x1b[0m"));
+        assert!(rich.ok_tag().contains("\x1b[32m[ok]\x1b[0m"));
+        assert!(rich.err_tag().contains("\x1b[31m[!!]\x1b[0m"));
+        assert!(rich.warn_tag().contains("\x1b[33m[>>]\x1b[0m"));
+    }
+
+    #[test]
+    fn preset_choice_parses_numbers_and_names() {
+        assert_eq!(
+            parse_preset_choice("", "compose_build").unwrap(),
+            "compose_build"
+        );
+        assert_eq!(parse_preset_choice("1", "custom").unwrap(), "compose_build");
+        assert_eq!(parse_preset_choice("2", "custom").unwrap(), "compose_pull");
+        assert_eq!(parse_preset_choice("3", "custom").unwrap(), "compose_up");
+        assert_eq!(parse_preset_choice("4", "compose_build").unwrap(), "custom");
+        assert_eq!(
+            parse_preset_choice("compose_pull", "custom").unwrap(),
+            "compose_pull"
+        );
+        assert!(parse_preset_choice("9", "custom").is_err());
+    }
+
+    #[test]
+    fn unique_github_key_id_avoids_collisions() {
+        let keys = vec![
+            config::GithubKey {
+                id: "octocat".into(),
+                label: "octocat".into(),
+                host: "github.com".into(),
+                token: "t1".into(),
+            },
+            config::GithubKey {
+                id: "octocat-2".into(),
+                label: "octocat".into(),
+                host: "github.com".into(),
+                token: "t2".into(),
+            },
+        ];
+        assert_eq!(unique_github_key_id("octocat", &keys), "octocat-3");
+        assert_eq!(unique_github_key_id("Work Account", &keys), "work-account");
+        assert_eq!(unique_github_key_id("!!!", &[]), "github");
     }
 
     #[test]
@@ -2189,5 +3312,338 @@ mod tests {
         assert!(p.infisical.is_configured());
         let err = p.validate().unwrap_err().to_string();
         assert!(err.contains("environment"), "{err}");
+    }
+
+    #[test]
+    fn clap_accepts_positional_and_flag_id_for_project_commands() {
+        // key + aliases (secret, deploy-key)
+        for cmd_name in ["key", "secret", "deploy-key"] {
+            let Commands::Key { target, id, rotate } = parse(&["webhookr", cmd_name, "app"]) else {
+                panic!("expected key for {cmd_name}");
+            };
+            assert_eq!(resolve_id(target, id).unwrap(), "app");
+            assert!(!rotate);
+
+            let Commands::Key { target, id, rotate } =
+                parse(&["webhookr", cmd_name, "--id", "app", "--rotate"])
+            else {
+                panic!("expected key with --id for {cmd_name}");
+            };
+            assert_eq!(resolve_id(target, id).unwrap(), "app");
+            assert!(rotate);
+        }
+
+        // key with no id (for TTY picker)
+        let Commands::Key { target, id, .. } = parse(&["webhookr", "key"]) else {
+            panic!("expected key");
+        };
+        assert_eq!(target, None);
+        assert_eq!(id, None);
+
+        // show + alias info
+        for cmd_name in ["show", "info"] {
+            let Commands::Show { target, id } = parse(&["webhookr", cmd_name, "app"]) else {
+                panic!("expected show for {cmd_name}");
+            };
+            assert_eq!(resolve_id(target, id).unwrap(), "app");
+
+            let Commands::Show { target, id } = parse(&["webhookr", cmd_name, "--id", "app"])
+            else {
+                panic!("expected show with --id for {cmd_name}");
+            };
+            assert_eq!(resolve_id(target, id).unwrap(), "app");
+        }
+
+        // run
+        let Commands::Run {
+            target,
+            id,
+            no_pull,
+            branch,
+        } = parse(&["webhookr", "run", "app", "--no-pull", "--branch", "staging"])
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+        assert!(no_pull);
+        assert_eq!(branch.as_deref(), Some("staging"));
+
+        let Commands::Run { target, id, .. } = parse(&["webhookr", "run", "--id", "app"]) else {
+            panic!("expected run with --id");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+
+        // logs
+        let Commands::Logs { target, id, lines } =
+            parse(&["webhookr", "logs", "app", "--lines", "100"])
+        else {
+            panic!("expected logs");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+        assert_eq!(lines, 100);
+
+        let Commands::Logs { target, id, .. } = parse(&["webhookr", "logs", "--id", "app"]) else {
+            panic!("expected logs with --id");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+
+        // edit
+        let Commands::Edit {
+            target,
+            id,
+            workdir,
+            github_key,
+            ..
+        } = parse(&[
+            "webhookr",
+            "edit",
+            "app",
+            "--workdir",
+            "packages/web",
+            "--github-key",
+            "personal",
+        ])
+        else {
+            panic!("expected edit");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+        assert_eq!(workdir.as_deref(), Some("packages/web"));
+        assert_eq!(github_key.as_deref(), Some("personal"));
+
+        let Commands::Edit {
+            target,
+            id,
+            workdir,
+            ..
+        } = parse(&["webhookr", "edit", "--id", "app", "--working-dir", ""])
+        else {
+            panic!("expected edit with --id");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+        assert_eq!(workdir.as_deref(), Some(""));
+
+        // remove
+        let Commands::Remove { target, id, yes } = parse(&["webhookr", "remove", "app", "--yes"])
+        else {
+            panic!("expected remove");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+        assert!(yes);
+
+        let Commands::Remove { target, id, .. } = parse(&["webhookr", "remove", "--id", "app"])
+        else {
+            panic!("expected remove with --id");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "app");
+    }
+
+    #[test]
+    fn clap_parses_domain_subcommands() {
+        let Commands::Domain { action } = parse(&["webhookr", "domain"]) else {
+            panic!("expected domain");
+        };
+        assert!(action.is_none());
+
+        let Commands::Domain {
+            action: Some(DomainAction::Show),
+        } = parse(&["webhookr", "domain", "show"])
+        else {
+            panic!("expected domain show");
+        };
+
+        let Commands::Domain {
+            action: Some(DomainAction::Set { domain }),
+        } = parse(&["webhookr", "domain", "set", "hooks.example.com"])
+        else {
+            panic!("expected domain set");
+        };
+        assert_eq!(domain, "hooks.example.com");
+
+        let Commands::Domain {
+            action: Some(DomainAction::Clear),
+        } = parse(&["webhookr", "domain", "clear"])
+        else {
+            panic!("expected domain clear");
+        };
+    }
+
+    #[test]
+    fn clap_parses_web_enable_port_and_web_port() {
+        let Commands::Web {
+            action:
+                WebAction::Enable {
+                    addr,
+                    port,
+                    hostname,
+                },
+        } = parse(&[
+            "webhookr",
+            "web",
+            "enable",
+            "--port",
+            "9005",
+            "--hostname",
+            "deploy.example.com",
+        ])
+        else {
+            panic!("expected web enable");
+        };
+        assert_eq!(addr, None);
+        assert_eq!(port, Some(9005));
+        assert_eq!(hostname.as_deref(), Some("deploy.example.com"));
+
+        let Commands::Web {
+            action: WebAction::Port { port },
+        } = parse(&["webhookr", "web", "port", "9005"])
+        else {
+            panic!("expected web port");
+        };
+        assert_eq!(port, "9005");
+
+        let Commands::Web {
+            action: WebAction::Port { port },
+        } = parse(&["webhookr", "web", "port", "0.0.0.0:9005"])
+        else {
+            panic!("expected web port with host");
+        };
+        assert_eq!(port, "0.0.0.0:9005");
+    }
+
+    #[test]
+    fn clap_parses_add_and_branch_workdir() {
+        let Commands::Add {
+            name,
+            path,
+            workdir,
+            github_key,
+            branch,
+            repository,
+            preset,
+            compose_file,
+            ..
+        } = parse(&[
+            "webhookr",
+            "add",
+            "--name",
+            "Web",
+            "--path",
+            "/srv/web",
+            "--workdir",
+            "apps/web",
+            "--github-key",
+            "work",
+        ])
+        else {
+            panic!("expected add");
+        };
+        assert_eq!(name.as_deref(), Some("Web"));
+        assert_eq!(path.as_deref(), Some("/srv/web"));
+        assert_eq!(workdir.as_deref(), Some("apps/web"));
+        assert_eq!(github_key.as_deref(), Some("work"));
+        assert_eq!(branch, None);
+        assert_eq!(repository, None);
+        assert_eq!(preset, None);
+        assert_eq!(compose_file, None);
+
+        let Commands::Branch {
+            action:
+                BranchAction::Add {
+                    project,
+                    branch,
+                    workdir,
+                    ..
+                },
+        } = parse(&[
+            "webhookr",
+            "branch",
+            "add",
+            "app",
+            "sandbox",
+            "--workdir",
+            "infra",
+        ])
+        else {
+            panic!("expected branch add");
+        };
+        assert_eq!(project, "app");
+        assert_eq!(branch, "sandbox");
+        assert_eq!(workdir.as_deref(), Some("infra"));
+
+        let Commands::Branch {
+            action:
+                BranchAction::Set {
+                    project,
+                    branch,
+                    key,
+                    value,
+                },
+        } = parse(&[
+            "webhookr", "branch", "set", "app", "sandbox", "workdir", "sub",
+        ])
+        else {
+            panic!("expected branch set");
+        };
+        assert_eq!(project, "app");
+        assert_eq!(branch, "sandbox");
+        assert_eq!(key, "workdir");
+        assert_eq!(value, "sub");
+    }
+
+    #[test]
+    fn clap_parses_github_key_subcommands_and_alias() {
+        let Commands::GithubKey {
+            action: GithubKeyAction::List,
+        } = parse(&["webhookr", "github-key", "list"])
+        else {
+            panic!("expected github-key list");
+        };
+
+        let Commands::GithubKey {
+            action:
+                GithubKeyAction::Add {
+                    id,
+                    label,
+                    host,
+                    token,
+                },
+        } = parse(&[
+            "webhookr",
+            "gh-key",
+            "add",
+            "--id",
+            "work",
+            "--label",
+            "Work",
+            "--host",
+            "ghe.example.com",
+            "--token",
+            "ghp_123",
+        ])
+        else {
+            panic!("expected gh-key add");
+        };
+        assert_eq!(id.as_deref(), Some("work"));
+        assert_eq!(label.as_deref(), Some("Work"));
+        assert_eq!(host.as_deref(), Some("ghe.example.com"));
+        assert_eq!(token.as_deref(), Some("ghp_123"));
+
+        let Commands::GithubKey {
+            action: GithubKeyAction::Remove { target, id },
+        } = parse(&["webhookr", "github-key", "remove", "work"])
+        else {
+            panic!("expected github-key remove");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "work");
+
+        let Commands::GithubKey {
+            action: GithubKeyAction::Test { target, id },
+        } = parse(&["webhookr", "gh-key", "test", "--id", "work"])
+        else {
+            panic!("expected gh-key test");
+        };
+        assert_eq!(resolve_id(target, id).unwrap(), "work");
+
+        // cloudflare subcommand has been removed
+        assert!(Cli::try_parse_from(["webhookr", "cloudflare", "--api-token", "t"]).is_err());
     }
 }
