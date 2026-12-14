@@ -65,7 +65,7 @@ pub fn page(title: &str, body: Markup) -> Markup {
                 footer class="footer" {
                     span { "webhookr " (version) }
                     span class="warn-inline" {
-                        "No login — protect this page with Cloudflare Access."
+                        "No login — protect this page behind a reverse proxy with authentication."
                     }
                 }
             }

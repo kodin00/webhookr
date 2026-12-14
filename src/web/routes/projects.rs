@@ -223,7 +223,7 @@ pub(crate) async fn detail_body(
                     table {
                         thead { tr {
                             th { "Branch" } th { "Deployment" } th { "Compose file / command" }
-                            th { "Env file" } th { "Compose project" } th { "Command" } th {}
+                            th { "Working directory" } th { "Env file" } th { "Compose project" } th { "Command" } th {}
                         } }
                         tbody {
                             @for target in &targets {
@@ -239,6 +239,9 @@ pub(crate) async fn detail_body(
                                     td { (target.preset_label()) }
                                     td class="mono small" {
                                         @if target.uses_compose() { (target.compose_file) } @else { (target.command) }
+                                    }
+                                    td class="mono small" {
+                                        @if target.working_dir.trim().is_empty() { "—" } @else { (target.working_dir) }
                                     }
                                     td class="mono small" {
                                         @if target.env_file.trim().is_empty() { "—" } @else { (target.env_file) }
@@ -272,6 +275,9 @@ pub(crate) async fn detail_body(
             h2 { "Configuration" }
             (views::code_field("ID", &project.id))
             (views::code_field("Path", &project.path))
+            @if !project.working_dir.trim().is_empty() {
+                (views::code_field("Working directory", &project.working_dir))
+            }
             @if !project.repository.is_empty() {
                 (views::code_field("Repository", &project.repository))
                 (views::field("GitHub key", credentials))
@@ -688,6 +694,7 @@ pub async fn new_form() -> Result<Markup, WebError> {
         path: String::new(),
         branch: "main".to_string(),
         command: String::new(),
+        working_dir: String::new(),
         deploy_preset: "custom".to_string(),
         compose_file: "compose.yaml".to_string(),
         compose_profiles: String::new(),
@@ -972,6 +979,15 @@ fn project_form(
                 }
                 div id="deploy-fields" { (deploy_fields_markup(form)) }
                 label {
+                    span { "Working directory" span class="optional" { "optional" } }
+                    input type="text" name="working_dir" class="mono" value=(form.working_dir)
+                          placeholder="e.g. apps/api or deploy (blank = project root)";
+                    span class="hint" {
+                        "Directory where the deploy command runs — relative to the project path \
+                         or an absolute path. Leave blank to run in the project root."
+                    }
+                }
+                label {
                     span { "Env file" span class="optional" { "optional, compose presets" } }
                     input type="text" name="env_file" class="mono" value=(form.env_file)
                           placeholder=".env";
@@ -1234,6 +1250,15 @@ fn branch_row(index: &str, row: &BranchRow, compose_project_default: &str) -> Ma
                 textarea name=(key("command")) rows="2" placeholder="./deploy-sandbox.sh" { (row.command) }
             }
             label {
+                span { "Working directory" span class="optional" { "optional" } }
+                input type="text" name=(key("working_dir")) class="mono" value=(row.working_dir)
+                      placeholder="e.g. apps/api or deploy (blank = project root)";
+                span class="hint" {
+                    "Directory where this branch's deploy command runs — relative to the project \
+                     path or an absolute path. Leave blank to run in the project root."
+                }
+            }
+            label {
                 span { "Compose file" span class="optional" { "compose presets" } }
                 input type="text" name=(key("compose_file")) class="mono" value=(row.compose_file)
                       placeholder="docker-compose.sandbox.yml";
@@ -1306,6 +1331,7 @@ pub async fn deploy_fields(Query(query): Query<PresetQuery>) -> Markup {
         path: String::new(),
         branch: String::new(),
         command: query.command.unwrap_or_default(),
+        working_dir: String::new(),
         deploy_preset: query.deploy_preset.unwrap_or_else(|| "custom".to_string()),
         compose_file: query
             .compose_file
@@ -2302,5 +2328,39 @@ mod tests {
             text.contains("no Infisical source configured"),
             "importing without a source is refused with a clear error: {text}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn detail_and_forms_show_working_dir() {
+        let _env = TestEnv::new("working-dir");
+
+        let mut app = config_crate::AppConfig::default();
+        let mut project = site_project();
+        project.working_dir = "apps/api".into();
+        let mut extra = config_crate::BranchTarget::new("sandbox".into());
+        extra.working_dir = "apps/sandbox".into();
+        project.branches.push(extra);
+        app.projects.push(project);
+        config::save_config(&app).unwrap();
+
+        let page = detail_body("site", false, None).await.unwrap().0;
+        assert!(page.contains("Working directory"), "{page}");
+        assert!(page.contains("apps/api"), "{page}");
+        assert!(page.contains("apps/sandbox"), "{page}");
+
+        let new_page = super::new_form().await.unwrap().0;
+        assert!(new_page.contains(r#"name="working_dir""#), "{new_page}");
+        assert!(
+            new_page.contains(r#"name="bt__i___working_dir""#),
+            "{new_page}"
+        );
+
+        let edit_page = super::edit_form(axum::extract::Path("site".to_string()))
+            .await
+            .unwrap()
+            .0;
+        assert!(edit_page.contains("apps/api"), "{edit_page}");
+        assert!(edit_page.contains("apps/sandbox"), "{edit_page}");
     }
 }

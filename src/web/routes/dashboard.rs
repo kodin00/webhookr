@@ -45,22 +45,19 @@ pub async fn index() -> Result<Markup, WebError> {
             @if cfg.web.enabled {
                 (views::code_field("Admin UI", &cfg.web.listen_addr))
             }
-            @match &cfg.cloudflare {
-                Some(tunnel) => {
-                    (views::code_field("Public webhook host", &tunnel.hostname))
-                    @match &tunnel.admin_hostname {
-                        Some(host) => (views::code_field("Public admin host", host)),
-                        None => p class="muted" {
-                            "The admin UI is not routed through the tunnel yet. "
-                            a href="/settings/cloudflare" { "Configure it" }
-                            "."
-                        }
-                    }
+            @if let Some(base) = cfg.domain.as_deref().and_then(config::domain_base_url) {
+                (views::code_field("Public domain", &base))
+                @if let Some(host) = cfg.web.hostname.as_deref().filter(|h| !h.trim().is_empty()) {
+                    (views::code_field("Admin hostname", host))
                 }
-                None => p class="muted" {
-                    "No Cloudflare Tunnel configured. "
-                    a href="/settings/cloudflare" { "Set one up" }
-                    " to get an HTTPS webhook URL."
+            } @else {
+                @if let Some(host) = cfg.web.hostname.as_deref().filter(|h| !h.trim().is_empty()) {
+                    (views::code_field("Admin hostname", host))
+                }
+                p class="muted" {
+                    "No public domain configured. "
+                    a href="/settings" { "Set one in Settings" }
+                    " to use your domain in webhook URLs."
                 }
             }
         }
@@ -120,5 +117,60 @@ fn project_grid(cfg: &config::AppConfig) -> Markup {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config;
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn listener_card_shows_public_domain_or_prompt() {
+        let _config_dir = crate::util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _state_dir = crate::util::STATE_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct UnsetDirs;
+        impl Drop for UnsetDirs {
+            fn drop(&mut self) {
+                std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+                std::env::remove_var("WEBHOOKR_CONFIG");
+                std::env::remove_var("WEBHOOKR_STATE_DIR");
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "webhookr-web-dash-{}",
+            crate::util::new_run_id()
+        ));
+        std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+        std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+        std::env::set_var("WEBHOOKR_STATE_DIR", root.join("state"));
+        let _unset = UnsetDirs;
+
+        let mut cfg = config::AppConfig::default();
+        config::save_config(&cfg).unwrap();
+
+        let without_domain = super::index().await.unwrap().0;
+        assert!(
+            without_domain.contains("No public domain configured."),
+            "{without_domain}"
+        );
+        assert!(without_domain.contains(r#"href="/settings""#));
+
+        cfg.domain = Some("hooks.example.com".into());
+        cfg.web.hostname = Some("admin.example.com".into());
+        config::save_config(&cfg).unwrap();
+
+        let with_domain = super::index().await.unwrap().0;
+        assert!(with_domain.contains("Public domain"), "{with_domain}");
+        assert!(with_domain.contains("https://hooks.example.com"));
+        assert!(with_domain.contains("Admin hostname"));
+        assert!(with_domain.contains("admin.example.com"));
+        assert!(!with_domain.contains("No public domain configured."));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
