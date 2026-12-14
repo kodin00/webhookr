@@ -34,11 +34,6 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
-/// Owner-only credential file used by the Cloudflare Tunnel connector.
-pub fn cloudflare_credentials_path() -> PathBuf {
-    config_dir().join("cloudflare-credentials.json")
-}
-
 /// Directory for runtime state (run history) and logs.
 pub fn state_dir() -> PathBuf {
     if let Ok(p) = std::env::var("WEBHOOKR_STATE_DIR") {
@@ -949,31 +944,6 @@ fn validate_compose_project(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remotely-managed Cloudflare Tunnel attached to the webhook listener.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CloudflareConfig {
-    /// Public hostname for the webhook listener.
-    pub hostname: String,
-    pub account_id: String,
-    /// Zone of [`Self::hostname`].
-    pub zone_id: String,
-    pub tunnel_id: String,
-    pub tunnel_name: String,
-    /// Public hostname routed to the admin UI port, when one is configured.
-    /// The admin UI needs its own hostname: putting Access on the webhook
-    /// hostname would break GitHub, which cannot complete an Access login.
-    #[serde(default)]
-    pub admin_hostname: Option<String>,
-    /// Zone of [`Self::admin_hostname`] when it differs from [`Self::zone_id`].
-    #[serde(default)]
-    pub admin_zone_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CloudflareCredentials {
-    pub tunnel_token: String,
-}
-
 /// Browser admin UI.
 ///
 /// Disabled unless explicitly turned on: the UI has no login of its own, so an
@@ -983,17 +953,17 @@ pub struct WebConfig {
     /// Master switch.
     #[serde(default)]
     pub enabled: bool,
-    /// Bind address. Loopback by default — `cloudflared` connects from the same
-    /// host, so the tunnel still works while the port stays off the LAN and off
-    /// the public interface, where it would bypass Cloudflare Access entirely.
+    /// Bind address. Loopback by default so a local reverse proxy (Nginx,
+    /// Caddy, Traefik, etc.) can reach it while keeping the port off the LAN
+    /// and off the public interface.
     #[serde(default = "default_web_addr")]
     pub listen_addr: String,
-    /// Public hostname routed to the admin port through `cloudflared`.
+    /// Optional public hostname routed to the admin port via a reverse proxy.
     #[serde(default)]
     pub hostname: Option<String>,
     /// Reject requests without a `Cf-Access-Jwt-Assertion` header. A presence
     /// check only — it does not validate the JWT — so it is defence in depth
-    /// behind Access, never a substitute for it.
+    /// behind an authenticating proxy, never a substitute for one.
     #[serde(default)]
     pub require_access_header: bool,
 }
@@ -1233,9 +1203,6 @@ pub struct AppConfig {
     /// Public domain that fronts the webhook listener (e.g. `hooks.example.com`).
     #[serde(default)]
     pub domain: Option<String>,
-    /// Public hostname routed to the local listener through `cloudflared`.
-    #[serde(default)]
-    pub cloudflare: Option<CloudflareConfig>,
     /// Browser admin UI settings.
     #[serde(default)]
     pub web: WebConfig,
@@ -1259,7 +1226,6 @@ impl Default for AppConfig {
             listen_addr: format!("0.0.0.0:{port}"),
             projects: Vec::new(),
             domain: None,
-            cloudflare: None,
             web: WebConfig::default(),
             telegram: TelegramConfig::default(),
             github_keys: Vec::new(),
@@ -1512,27 +1478,6 @@ pub fn update_config<T>(f: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T
     Ok(out)
 }
 
-pub fn load_cloudflare_credentials() -> Result<CloudflareCredentials> {
-    let path = cloudflare_credentials_path();
-    let text = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "failed to read Cloudflare credentials at {}",
-            path.display()
-        )
-    })?;
-    serde_json::from_str(&text).with_context(|| {
-        format!(
-            "failed to parse Cloudflare credentials at {}",
-            path.display()
-        )
-    })
-}
-
-pub fn save_cloudflare_credentials(credentials: &CloudflareCredentials) -> Result<()> {
-    let text = serde_json::to_string_pretty(credentials)?;
-    write_atomic(&cloudflare_credentials_path(), &text, true)
-}
-
 #[cfg(unix)]
 fn set_owner_only(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -1582,7 +1527,7 @@ mod tests {
         assert!(!project.status_reports);
         assert!(project.status_token.is_empty());
         assert!(project.status_context.is_empty());
-        assert!(config.cloudflare.is_none());
+        assert!(config.domain.is_none());
         // A config written before the web UI existed must not switch it on.
         assert!(!config.web.enabled);
         assert_eq!(config.web.listen_addr, "127.0.0.1:9001");
@@ -2128,8 +2073,10 @@ mod tests {
 
     #[test]
     fn webhook_url_prefers_domain_then_admin_hostname_then_listen_addr() {
-        let mut config = AppConfig::default();
-        config.listen_addr = "0.0.0.0:9000".into();
+        let mut config = AppConfig {
+            listen_addr: "0.0.0.0:9000".into(),
+            ..AppConfig::default()
+        };
         assert_eq!(
             super::webhook_url(&config, "site"),
             "http://0.0.0.0:9000/hooks/site"
@@ -2400,5 +2347,23 @@ mod tests {
         // token — no credentials, which is correct for a public repo.
         project.github_key_id = String::new();
         assert_eq!(app.git_token_for(&project), "");
+    }
+
+    #[test]
+    fn legacy_config_with_removed_cloudflare_block_still_loads() {
+        let json = r#"{
+            "listen_addr": "0.0.0.0:9000",
+            "projects": [],
+            "cloudflare": {
+                "hostname": "old.example.com",
+                "account_id": "acc",
+                "zone_id": "zone",
+                "tunnel_id": "tun",
+                "tunnel_name": "webhookr"
+            }
+        }"#;
+        let config: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.listen_addr, "0.0.0.0:9000");
+        assert!(config.domain.is_none());
     }
 }

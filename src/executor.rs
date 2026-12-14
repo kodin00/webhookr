@@ -2399,8 +2399,7 @@ mod tests {
         project.working_dir = "nope".into();
         let error = super::deploy(&project, &[], None, &mut log, &cancel)
             .await
-            .err()
-            .expect("missing working dir must fail");
+            .expect_err("missing working dir must fail");
         assert!(format!("{error:#}").contains("working directory does not exist"));
 
         // Env files fall back to the checkout root when the working dir has none.

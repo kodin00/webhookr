@@ -49,8 +49,16 @@ impl Style {
         self.wrap("2", text)
     }
 
+    fn dim_pad(&self, text: &str, width: usize) -> String {
+        self.dim(&format!("{text:<width$}"))
+    }
+
     fn cyan(&self, text: &str) -> String {
         self.wrap("36", text)
+    }
+
+    fn cyan_pad(&self, text: &str, width: usize) -> String {
+        self.cyan(&format!("{text:<width$}"))
     }
 
     fn green(&self, text: &str) -> String {
@@ -817,6 +825,16 @@ fn format_status(status: &str, style: &Style) -> String {
     }
 }
 
+fn format_status_pad(status: &str, width: usize, style: &Style) -> String {
+    let padded = format!("{status:<width$}");
+    match status {
+        "success" => style.green(&padded),
+        "failed" => style.red(&padded),
+        "running" | "interrupted" | "cancelled" => style.yellow(&padded),
+        _ => style.dim(&padded),
+    }
+}
+
 /// Derive a URL slug from a name: lowercase, spaces to `-`, strip everything
 /// that isn't alphanumeric, `-`, or `_`.
 pub(crate) fn slugify(name: &str) -> String {
@@ -832,7 +850,7 @@ pub(crate) fn slugify(name: &str) -> String {
 }
 
 fn print_project(p: &ProjectConfig, style: &Style) {
-    let label = |name: &str| format!("  {:<16}", style.dim(name));
+    let label = |name: &str| format!("  {} ", style.dim_pad(name, 16));
     println!("{}{}", label("id:"), style.cyan(&p.id));
     println!("{}{}", label("name:"), p.name);
     println!("{}{}", label("path:"), p.path);
@@ -1102,8 +1120,8 @@ fn cmd_status() -> Result<()> {
 
     println!("{}", style.bold("webhookr status"));
     println!(
-        "  {:<16} {} ({})",
-        style.dim("webhooks:"),
+        "  {} {} ({})",
+        style.dim_pad("webhooks:", 16),
         cfg.listen_addr,
         if hook_running {
             style.green(&format!("running on port {hook_port}"))
@@ -1113,8 +1131,8 @@ fn cmd_status() -> Result<()> {
     );
     if cfg.web.enabled {
         println!(
-            "  {:<16} http://{} ({})",
-            style.dim("web admin UI:"),
+            "  {} http://{} ({})",
+            style.dim_pad("web admin UI:", 16),
             cfg.web.listen_addr,
             if web_running {
                 style.green(&format!("running on port {web_port}"))
@@ -1124,21 +1142,21 @@ fn cmd_status() -> Result<()> {
         );
     } else {
         println!(
-            "  {:<16} {} {}",
-            style.dim("web admin UI:"),
+            "  {} {} {}",
+            style.dim_pad("web admin UI:", 16),
             style.dim("disabled"),
             style.dim(&format!("(port {web_port} when enabled)"))
         );
     }
     match cfg.domain.as_deref().and_then(config::domain_base_url) {
         Some(base) => println!(
-            "  {:<16} {}",
-            style.dim("public domain:"),
+            "  {} {}",
+            style.dim_pad("public domain:", 16),
             style.cyan(&base)
         ),
         None => println!(
-            "  {:<16} {}",
-            style.dim("public domain:"),
+            "  {} {}",
+            style.dim_pad("public domain:", 16),
             style.dim("not configured — run 'webhookr domain set <domain>'")
         ),
     }
@@ -1163,16 +1181,20 @@ fn cmd_status() -> Result<()> {
         println!();
         println!("  {} ({})", style.bold(&p.name), style.cyan(&p.id));
         println!(
-            "    {:<13} {}",
-            style.dim("webhook:"),
+            "    {} {}",
+            style.dim_pad("webhook:", 13),
             style.cyan(&webhook_url(&cfg, &p.id))
         );
-        println!("    {:<13} {}", style.dim("branch:"), p.branch);
+        println!("    {} {}", style.dim_pad("branch:", 13), p.branch);
         if !p.working_dir.trim().is_empty() {
-            println!("    {:<13} {}", style.dim("workdir:"), p.working_dir.trim());
+            println!(
+                "    {} {}",
+                style.dim_pad("workdir:", 13),
+                p.working_dir.trim()
+            );
         }
-        println!("    {:<13} {}", style.dim("command:"), preview);
-        println!("    {:<13} {last}", style.dim("last run:"));
+        println!("    {} {}", style.dim_pad("command:", 13), preview);
+        println!("    {} {last}", style.dim_pad("last run:", 13));
         println!(
             "    {}",
             style.dim(&format!(
@@ -1231,8 +1253,8 @@ fn cmd_show(target: Option<String>, id: Option<String>) -> Result<()> {
 
     println!("{} ({})", style.bold(&p.name), style.cyan(&p.id));
     println!(
-        "  {:<16}{}",
-        style.dim("webhook:"),
+        "  {} {}",
+        style.dim_pad("webhook:", 16),
         style.cyan(&webhook_url(&cfg, &p.id))
     );
     print_project(p, &style);
@@ -1261,8 +1283,8 @@ fn cmd_show(target: Option<String>, id: Option<String>) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".to_string());
             println!(
-                "  {:<10} {}  branch {:<12} commit {:<8} {}  {}",
-                format_status(&r.status, &style),
+                "  {} {}  branch {:<12} commit {:<8} {}  {}",
+                format_status_pad(&r.status, 10, &style),
                 style.cyan(&short_sha(&r.id)),
                 branch,
                 commit,
@@ -1495,13 +1517,13 @@ fn cmd_add(
     print_project(&project, &style);
     println!();
     println!(
-        "  {:<16}{}",
-        style.dim("webhook URL:"),
+        "  {} {}",
+        style.dim_pad("webhook URL:", 16),
         style.cyan(&hook_url)
     );
     println!(
-        "  {:<16}{}",
-        style.dim("deploy key:"),
+        "  {} {}",
+        style.dim_pad("deploy key:", 16),
         style.bold(&project.secret)
     );
     println!(
@@ -1694,22 +1716,34 @@ fn cmd_key(target: Option<String>, id: Option<String>, rotate: bool) -> Result<(
     } else {
         println!("{} ({})", style.bold(&p.name), style.cyan(&p.id));
     }
-    println!("  {:<14} {}", style.dim("webhook URL:"), style.cyan(&url));
     println!(
-        "  {:<14} {}",
-        style.dim("deploy key:"),
+        "  {} {}",
+        style.dim_pad("webhook URL:", 14),
+        style.cyan(&url)
+    );
+    println!(
+        "  {} {}",
+        style.dim_pad("deploy key:", 14),
         style.bold(&p.secret)
     );
-    println!("  {:<14} {}", style.dim("verify mode:"), p.verify_mode);
+    println!("  {} {}", style.dim_pad("verify mode:", 14), p.verify_mode);
     println!();
     if p.verify_mode == "github" {
         println!(
             "{}",
             style.dim("GitHub -> Settings -> Webhooks -> Add webhook:")
         );
-        println!("  {:<14} {}", style.dim("Payload URL:"), style.cyan(&url));
-        println!("  {:<14} application/json", style.dim("Content type:"));
-        println!("  {:<14} {}", style.dim("Secret:"), style.bold(&p.secret));
+        println!(
+            "  {} {}",
+            style.dim_pad("Payload URL:", 14),
+            style.cyan(&url)
+        );
+        println!("  {} application/json", style.dim_pad("Content type:", 14));
+        println!(
+            "  {} {}",
+            style.dim_pad("Secret:", 14),
+            style.bold(&p.secret)
+        );
     } else {
         println!("{}", style.dim("trigger via curl:"));
         println!("  curl -X POST -H \"X-Webhookr-Key: {}\" {}", p.secret, url);
@@ -2098,8 +2132,8 @@ fn cmd_domain(action: DomainAction) -> Result<()> {
                 println!("{}", style.bold("webhook URLs:"));
                 for p in &cfg.projects {
                     println!(
-                        "  {:<20} {}",
-                        style.cyan(&p.id),
+                        "  {} {}",
+                        style.cyan_pad(&p.id, 20),
                         style.cyan(&webhook_url(&cfg, &p.id))
                     );
                 }
@@ -2115,15 +2149,15 @@ fn cmd_domain(action: DomainAction) -> Result<()> {
                 Some(ref d) => {
                     println!("{} domain set to {}", style.ok_tag(), style.bold(d));
                     if let Some(base) = config::domain_base_url(d) {
-                        println!("  {:<12} {}", style.dim("base URL:"), style.cyan(&base));
+                        println!("  {} {}", style.dim_pad("base URL:", 12), style.cyan(&base));
                     }
                     if !cfg.projects.is_empty() {
                         println!();
                         println!("{}", style.bold("updated webhook URLs:"));
                         for p in &cfg.projects {
                             println!(
-                                "  {:<20} {}",
-                                style.cyan(&p.id),
+                                "  {} {}",
+                                style.cyan_pad(&p.id, 20),
                                 style.cyan(&webhook_url(&cfg, &p.id))
                             );
                         }
@@ -2189,7 +2223,11 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 .as_deref()
                 .and_then(config::domain_base_url)
             {
-                println!("  {:<16} {}", style.dim("public URL:"), style.cyan(&base));
+                println!(
+                    "  {} {}",
+                    style.dim_pad("public URL:", 16),
+                    style.cyan(&base)
+                );
             }
             println!();
             println!(
@@ -2240,8 +2278,8 @@ fn cmd_web(action: WebAction) -> Result<()> {
             let running = cfg.web.enabled && is_listening(&cfg.web.listen_addr);
             if cfg.web.enabled {
                 println!(
-                    "{:<16} {} on {} (port {web_port}, {})",
-                    style.dim("web admin UI:"),
+                    "{} {} on {} (port {web_port}, {})",
+                    style.dim_pad("web admin UI:", 16),
                     style.green("enabled"),
                     style.cyan(&format!("http://{}", cfg.web.listen_addr)),
                     if running {
@@ -2252,17 +2290,21 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 );
             } else {
                 println!(
-                    "{:<16} {} (configured: {}, port {web_port})",
-                    style.dim("web admin UI:"),
+                    "{} {} (configured: {}, port {web_port})",
+                    style.dim_pad("web admin UI:", 16),
                     style.dim("disabled"),
                     cfg.web.listen_addr
                 );
             }
             match cfg.domain.as_deref().and_then(config::domain_base_url) {
-                Some(base) => println!("{:<16} {}", style.dim("public domain:"), style.cyan(&base)),
+                Some(base) => println!(
+                    "{} {}",
+                    style.dim_pad("public domain:", 16),
+                    style.cyan(&base)
+                ),
                 None => println!(
-                    "{:<16} {}",
-                    style.dim("public domain:"),
+                    "{} {}",
+                    style.dim_pad("public domain:", 16),
                     style.dim("(none)")
                 ),
             }
@@ -2273,11 +2315,15 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 .and_then(config::domain_base_url)
             {
                 Some(base) => {
-                    println!("{:<16} {}", style.dim("admin hostname:"), style.cyan(&base))
+                    println!(
+                        "{} {}",
+                        style.dim_pad("admin hostname:", 16),
+                        style.cyan(&base)
+                    )
                 }
                 None => println!(
-                    "{:<16} {}",
-                    style.dim("admin hostname:"),
+                    "{} {}",
+                    style.dim_pad("admin hostname:", 16),
                     style.dim("(none)")
                 ),
             }

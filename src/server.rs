@@ -10,7 +10,6 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::cloudflare;
 use crate::config::{self, ProjectConfig};
 use crate::executor;
 use crate::github;
@@ -63,15 +62,10 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
         eprintln!("webhookr: could not tidy interrupted runs: {error:#}");
     }
 
-    let _tunnel = match cloudflare::spawn_connector(&cfg) {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!("webhookr: Cloudflare Tunnel is not running: {error:#}");
-            None
-        }
-    };
-
     println!("webhookr listening on http://{}", cfg.listen_addr);
+    if let Some(base) = cfg.domain.as_deref().and_then(config::domain_base_url) {
+        println!("  PUBLIC {base}");
+    }
     for project in &cfg.projects {
         println!(
             "  POST /hooks/{}  ->  {}  (branch {})",
@@ -80,28 +74,14 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
             project.branch_names().join(", ")
         );
     }
-    if let Some(tunnel) = &cfg.cloudflare {
-        println!(
-            "  PUBLIC https://{}  ->  http://127.0.0.1:{}  ({})",
-            tunnel.hostname,
-            config::listen_port(&cfg.listen_addr),
-            cloudflare::connector_label()
-        );
-    }
     if cfg.web.enabled {
         println!("webhookr admin UI on http://{}", cfg.web.listen_addr);
-        if let Some(host) = cfg
-            .cloudflare
-            .as_ref()
-            .and_then(|tunnel| tunnel.admin_hostname.as_deref())
-        {
-            println!(
-                "  PUBLIC https://{}  ->  http://127.0.0.1:{}",
-                host,
-                config::listen_port(&cfg.web.listen_addr)
-            );
+        if let Some(base) = config::admin_base_url(&cfg) {
+            println!("  PUBLIC {base}");
         }
-        println!("  !! the admin UI has no login; protect it with Cloudflare Access");
+        println!(
+            "  !! the admin UI has no login; protect it behind a reverse proxy with authentication"
+        );
     }
 
     let app = webhook_router();
@@ -126,7 +106,7 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
 
     // try_join! rather than spawn: if either listener dies the process exits
     // non-zero and systemd restarts it, instead of silently serving only half
-    // of what it should. `_tunnel` stays owned by this frame throughout.
+    // of what it should.
     tokio::try_join!(
         async { hooks.await.context("webhook listener stopped") },
         web::serve(&web_addr, state),

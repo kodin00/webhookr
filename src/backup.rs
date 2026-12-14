@@ -102,10 +102,10 @@ pub async fn database_for(p: &ProjectConfig) -> Option<DbInfo> {
                 let trimmed = p.database.service.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             };
-            if kind.is_some() && service.is_some() {
+            if let (Some(kind), Some(service)) = (kind, service.as_ref()) {
                 return Some(DbInfo {
-                    kind: kind.expect("checked above"),
-                    service: service.expect("checked above"),
+                    kind,
+                    service: service.clone(),
                     compose_files: resolve_compose_files(p),
                     profiles: if p.uses_compose() {
                         p.compose_profiles.clone()
