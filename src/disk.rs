@@ -26,6 +26,12 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// `path`. A path that does not exist yet (a checkout about to be cloned) is
 /// measured at its nearest existing ancestor. `None` when it cannot be read.
 pub fn available_bytes(path: &Path) -> Option<u64> {
+    filesystem_bytes(path).map(|(_, avail)| avail)
+}
+
+/// `(total_bytes, available_bytes)` on the filesystem holding `path` (or its
+/// nearest existing ancestor). `None` when `statvfs` cannot read it.
+pub fn filesystem_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
 
     let existing = path.ancestors().find(|p| p.exists())?;
@@ -38,7 +44,47 @@ pub fn available_bytes(path: &Path) -> Option<u64> {
     }
     // The field widths differ between Linux and macOS.
     #[allow(clippy::unnecessary_cast)]
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
+    #[allow(clippy::unnecessary_cast)]
+    let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    Some((total, avail))
+}
+
+/// Free and total space for one monitored filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesystemSpace {
+    pub path: PathBuf,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Free/total space for webhookr's state dir and Docker's data root (when
+/// local), deduplicated by backing filesystem device so a single-partition VPS
+/// is reported once rather than twice with identical numbers.
+pub fn monitored_filesystems() -> Vec<FilesystemSpace> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut seen_devs = HashSet::new();
+    let mut out = Vec::new();
+    for path in data_paths() {
+        let Some(existing) = path.ancestors().find(|p| p.exists()) else {
+            continue;
+        };
+        if let Ok(meta) = std::fs::metadata(existing) {
+            if !seen_devs.insert(meta.dev()) {
+                continue;
+            }
+        }
+        if let Some((total_bytes, available_bytes)) = filesystem_bytes(&path) {
+            out.push(FilesystemSpace {
+                path,
+                total_bytes,
+                available_bytes,
+            });
+        }
+    }
+    out
 }
 
 /// The filesystems a run writes to: the step's working directory, webhookr's
@@ -72,7 +118,7 @@ pub fn low_space(paths: &[PathBuf], min_free: u64) -> Option<String> {
 fn out_of_space_message(path: &Path, free: u64) -> String {
     format!(
         "server is out of disk space: {} free on the filesystem holding {} — free some \
-         space (e.g. `docker system prune`) and run again",
+         space (e.g. `webhookr clear-cache` or `docker system prune`) and run again",
         human_bytes(free),
         path.display()
     )
@@ -124,15 +170,18 @@ pub fn is_disk_full_io(error: &std::io::Error) -> bool {
     )
 }
 
-fn human_bytes(bytes: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
+pub fn human_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
     const GIB: u64 = 1024 * MIB;
     if bytes >= GIB {
         format!("{:.1} GiB", bytes as f64 / GIB as f64)
     } else if bytes >= MIB {
         format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
     } else {
-        format!("{} KiB", bytes / 1024)
+        format!("{bytes} B")
     }
 }
 
@@ -169,6 +218,8 @@ mod tests {
 
     #[test]
     fn sizes_read_as_sizes() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(512 * 1024), "512 KiB");
         assert_eq!(human_bytes(20 * 1024 * 1024), "20 MiB");
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");

@@ -26,6 +26,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 
 use crate::config::{self, webhook_url, AppConfig, ProjectConfig, PRESETS};
+use crate::disk;
 use crate::state;
 use crate::update;
 use crate::util;
@@ -41,7 +42,7 @@ const TEXT: Color = Color::Gray;
 
 // ----- menu --------------------------------------------------------------
 
-const MENU: [(&str, &str, &str); 11] = [
+const MENU: [(&str, &str, &str); 12] = [
     ("+", "Add project", "Register a checkout and deploy command"),
     ("U", "Update app", "Clone or pull source, then deploy"),
     (">", "Run deployment", "Deploy again without pulling source"),
@@ -60,6 +61,11 @@ const MENU: [(&str, &str, &str); 11] = [
         "^",
         "Update webhookr",
         "Check for a newer build and install it",
+    ),
+    (
+        "C",
+        "Clear cache",
+        "Free VPS disk space (Docker build cache, unused resources, logs)",
     ),
 ];
 
@@ -128,6 +134,7 @@ enum Screen {
     Wizard(Wizard),
     ServerSettings(ServerSettings),
     ConfirmDelete { index: usize },
+    ConfirmClearCache { all_images: bool },
     Key { index: usize },
     Log { text: String, scroll: u16 },
 }
@@ -588,6 +595,10 @@ impl App {
                 self.handle_confirm(key, index)?;
                 Ok(false)
             }
+            Screen::ConfirmClearCache { all_images } => {
+                self.handle_confirm_clear_cache(key, all_images);
+                Ok(false)
+            }
             Screen::Key { index } => {
                 self.handle_key(key, index)?;
                 Ok(false)
@@ -615,6 +626,7 @@ impl App {
             // Past index 9 the digit shortcut cannot reach it: a single
             // keypress only ever spells 1-9.
             KeyCode::Char('v') => self.activate_menu(10),
+            KeyCode::Char('c') => self.activate_menu(11),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.menu_selected = (self.menu_selected + 1) % MENU.len();
             }
@@ -649,6 +661,7 @@ impl App {
             8 => self.open_list(ListMode::Log),
             9 => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 0)),
             10 => self.self_update(),
+            11 => self.screen = Screen::ConfirmClearCache { all_images: false },
             _ => {}
         }
     }
@@ -689,6 +702,62 @@ impl App {
             text: util::strip_ansi(&text),
             scroll: 0,
         };
+    }
+
+    fn run_clear_cache(&mut self, all_images: bool, dry_run: bool) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.last_msg = Some("could not locate the webhookr binary".to_string());
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("clear-cache").stdin(std::process::Stdio::null());
+        if all_images {
+            cmd.arg("--all");
+        }
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+
+        let text = match cmd.output() {
+            Ok(output) => {
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                let errors = String::from_utf8_lossy(&output.stderr);
+                if !errors.trim().is_empty() {
+                    text.push_str(&errors);
+                }
+                if text.trim().is_empty() {
+                    text = "clear-cache produced no output".to_string();
+                }
+                text
+            }
+            Err(error) => format!("could not run clear-cache: {error}"),
+        };
+        self.screen = Screen::Log {
+            text: util::strip_ansi(&text),
+            scroll: 0,
+        };
+    }
+
+    fn handle_confirm_clear_cache(&mut self, key: KeyCode, all_images: bool) {
+        match key {
+            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char(' ') => {
+                self.screen = Screen::ConfirmClearCache {
+                    all_images: !all_images,
+                };
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.run_clear_cache(all_images, true);
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.run_clear_cache(all_images, false);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.screen = Screen::Menu;
+            }
+            _ => {
+                self.screen = Screen::ConfirmClearCache { all_images };
+            }
+        }
     }
 
     fn open_list(&mut self, mode: ListMode) {
@@ -1395,6 +1464,10 @@ impl App {
                 self.render_confirm(f, index);
                 self.screen = Screen::ConfirmDelete { index };
             }
+            Screen::ConfirmClearCache { all_images } => {
+                self.render_confirm_clear_cache(f, all_images);
+                self.screen = Screen::ConfirmClearCache { all_images };
+            }
             Screen::Key { index } => {
                 self.render_key(f, index);
                 self.screen = Screen::Key { index };
@@ -1526,7 +1599,7 @@ impl App {
             Paragraph::new(key_hints(&[
                 ("j/k", "move"),
                 ("enter", "select"),
-                ("1-9/g/w/v", "jump"),
+                ("1-9/g/w/v/c", "jump"),
                 ("q", "quit"),
             ])),
             chunks[3],
@@ -2395,6 +2468,67 @@ impl App {
         f.render_widget(para, area);
     }
 
+    fn render_confirm_clear_cache(&self, f: &mut Frame, all_images: bool) {
+        let area = centered_rect(76, 48, f.area());
+        f.render_widget(Clear, area);
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "Prune Docker build cache, stopped containers, unused images/networks, and old run logs.",
+                Style::default().fg(TEXT),
+            )),
+            Line::from(Span::styled(
+                "Running containers and Docker volumes are never touched.",
+                Style::default().fg(MUTED),
+            )),
+            Line::raw(""),
+        ];
+        for fs_space in disk::monitored_filesystems() {
+            lines.push(field_line(
+                "free space",
+                &format!(
+                    "{} free of {} ({})",
+                    disk::human_bytes(fs_space.available_bytes),
+                    disk::human_bytes(fs_space.total_bytes),
+                    fs_space.path.display()
+                ),
+            ));
+        }
+        lines.push(Line::raw(""));
+        let check = if all_images { "[x]" } else { "[ ]" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{check} "),
+                Style::default()
+                    .fg(if all_images { WARN } else { MUTED })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Also remove all unused tagged Docker images (--all)",
+                Style::default().fg(TEXT),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+        lines.push(key_hints(&[
+            ("enter/y", "clear now"),
+            ("d", "dry run"),
+            ("a/space", "toggle --all"),
+            ("esc/n", "cancel"),
+        ]));
+
+        let para = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(Span::styled(
+                        " disk & cache cleanup ",
+                        Style::default().fg(ACCENT),
+                    ))
+                    .border_style(Style::default().fg(ACCENT)),
+            )
+            .wrap(Wrap { trim: true });
+        f.render_widget(para, area);
+    }
+
     fn render_key(&self, f: &mut Frame, index: usize) {
         let p = &self.config.projects[index];
         let webhook = webhook_url(&self.config, &p.id);
@@ -2893,5 +3027,32 @@ mod tests {
         assert!(!w2.repo_autodetected);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_cache_confirm_screen_toggles_all_images_and_cancels() {
+        use crossterm::event::KeyCode;
+
+        let mut app = App::new(AppConfig::default());
+        assert!(!app.on_key(KeyCode::Char('c')).unwrap());
+        assert!(matches!(
+            app.screen,
+            super::Screen::ConfirmClearCache { all_images: false }
+        ));
+
+        assert!(!app.on_key(KeyCode::Char('a')).unwrap());
+        assert!(matches!(
+            app.screen,
+            super::Screen::ConfirmClearCache { all_images: true }
+        ));
+
+        assert!(!app.on_key(KeyCode::Char(' ')).unwrap());
+        assert!(matches!(
+            app.screen,
+            super::Screen::ConfirmClearCache { all_images: false }
+        ));
+
+        assert!(!app.on_key(KeyCode::Esc).unwrap());
+        assert!(matches!(app.screen, super::Screen::Menu));
     }
 }

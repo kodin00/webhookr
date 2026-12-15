@@ -58,6 +58,8 @@ pub fn page(title: &str, body: Markup) -> Markup {
                     @if let Some((full, message)) = crate::disk::status() {
                         p class={ "alert " (if full { "alert-error" } else { "alert-warn" }) } {
                             (message)
+                            " "
+                            a href="/settings#cache" { "Clear cache" }
                         }
                     }
                     (body)
