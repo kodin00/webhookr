@@ -10,16 +10,27 @@ use axum::{
 use maud::{html, Markup};
 use serde::Deserialize;
 
+use crate::cache;
 use crate::config;
+use crate::disk;
 use crate::update;
 use crate::web::views;
 use crate::web::WebError;
+
+#[derive(Default)]
+struct SettingsExtras<'a> {
+    notice: Option<&'a str>,
+    error: Option<&'a str>,
+    checked: Option<&'a Result<update::Build, String>>,
+    tested: Option<&'a Result<String, String>>,
+    cache_result: Option<&'a Result<cache::ClearReport, String>>,
+}
 
 pub async fn index() -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
     Ok(views::page(
         "Settings",
-        settings_body(&cfg, None, None, None, None),
+        settings_body(&cfg, SettingsExtras::default()),
     ))
 }
 
@@ -91,11 +102,18 @@ pub async fn save(Form(form): Form<SettingsForm>) -> Result<Response, WebError> 
         Ok(()) => Ok(Redirect::to("/settings?saved=1").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
+            let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
                     "Settings",
-                    settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
+                    settings_body(
+                        &cfg,
+                        SettingsExtras {
+                            error: Some(&err),
+                            ..Default::default()
+                        },
+                    ),
                 ),
             )
                 .into_response())
@@ -103,17 +121,11 @@ pub async fn save(Form(form): Form<SettingsForm>) -> Result<Response, WebError> 
     }
 }
 
-fn settings_body(
-    cfg: &config::AppConfig,
-    notice: Option<&str>,
-    error: Option<&str>,
-    checked: Option<&Result<update::Build, String>>,
-    tested: Option<&Result<String, String>>,
-) -> Markup {
+fn settings_body(cfg: &config::AppConfig, extras: SettingsExtras<'_>) -> Markup {
     html! {
         section class="page-head" { h1 { "Settings" } }
-        @if let Some(notice) = notice { (views::alert("ok", notice)) }
-        @if let Some(error) = error { (views::alert("error", error)) }
+        @if let Some(notice) = extras.notice { (views::alert("ok", notice)) }
+        @if let Some(error) = extras.error { (views::alert("error", error)) }
 
         form method="post" action="/settings" class="card form" {
             fieldset {
@@ -211,7 +223,7 @@ fn settings_body(
                          cannot see anything typed but unsaved above it."
                     }
                 }
-                @match tested {
+                @match extras.tested {
                     Some(Ok(msg)) => { (views::alert("ok", msg)) }
                     Some(Err(err)) => { (views::alert("error", err)) }
                     None => {}
@@ -279,7 +291,9 @@ fn settings_body(
 
         (infisical_card(cfg))
 
-        (version_card(checked))
+        (cache_card(extras.cache_result))
+
+        (version_card(extras.checked))
 
         section class="card" {
             h2 { "Paths" }
@@ -474,11 +488,18 @@ pub async fn infisical_add(Form(form): Form<InfisicalForm>) -> Result<Response, 
         Ok(()) => Ok(Redirect::to("/settings").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
+            let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
                     "Settings",
-                    settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
+                    settings_body(
+                        &cfg,
+                        SettingsExtras {
+                            error: Some(&err),
+                            ..Default::default()
+                        },
+                    ),
                 ),
             )
                 .into_response())
@@ -510,11 +531,18 @@ pub async fn infisical_delete(Path(id): Path<String>) -> Result<Response, WebErr
         Ok(()) => Ok(Redirect::to("/settings").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
+            let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
                     "Settings",
-                    settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
+                    settings_body(
+                        &cfg,
+                        SettingsExtras {
+                            error: Some(&err),
+                            ..Default::default()
+                        },
+                    ),
                 ),
             )
                 .into_response())
@@ -534,6 +562,249 @@ pub async fn infisical_test(Path(id): Path<String>) -> Result<Markup, WebError> 
     match crate::infisical::test_connection(connection).await {
         Ok(()) => Ok(html! { span class="hint good" { "✓ login ok" } }),
         Err(error) => Ok(html! { span class="warn-inline" { (format!("{error:#}")) } }),
+    }
+}
+
+// ----- disk & cache cleanup ----------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ClearCacheForm {
+    #[serde(default)]
+    pub build_cache: Option<String>,
+    #[serde(default)]
+    pub unused_docker: Option<String>,
+    #[serde(default)]
+    pub all_images: Option<String>,
+    #[serde(default)]
+    pub run_logs: Option<String>,
+}
+
+fn clear_options_from_form(form: &ClearCacheForm) -> cache::ClearOptions {
+    let unused_docker = form.unused_docker.is_some();
+    let all_images = form.all_images.is_some();
+    cache::ClearOptions {
+        build_cache: form.build_cache.is_some(),
+        unused_containers: unused_docker,
+        unused_images: unused_docker || all_images,
+        all_images,
+        unused_networks: unused_docker,
+        run_logs: form.run_logs.is_some(),
+    }
+}
+
+/// Disk free space, live Docker cache breakdown, and one-click cache cleanup.
+fn cache_card(cache_result: Option<&Result<cache::ClearReport, String>>) -> Markup {
+    let (filesystems, run_logs) = cache::inspect_local();
+    let logs_summary = if run_logs.reclaimable_files > 0 {
+        format!(
+            "{} file(s), {} total — {} old/orphaned ({} reclaimable)",
+            run_logs.total_files,
+            disk::human_bytes(run_logs.total_bytes),
+            run_logs.reclaimable_files,
+            disk::human_bytes(run_logs.reclaimable_bytes),
+        )
+    } else {
+        format!(
+            "{} file(s), {} total (nothing old or orphaned)",
+            run_logs.total_files,
+            disk::human_bytes(run_logs.total_bytes),
+        )
+    };
+
+    html! {
+        section id="cache" class="card" {
+            div class="card-head" {
+                h2 { "Disk & cache" }
+                button type="button" class="button small"
+                       hx-get="/f/cache-usage"
+                       hx-target="#docker-usage"
+                       hx-swap="innerHTML" {
+                    "Refresh usage"
+                }
+            }
+            p class="hint" {
+                "Free up VPS disk space by pruning Docker build cache, unused containers, \
+                 images, networks, and old run logs. Running containers and Docker volumes \
+                 are never touched."
+            }
+            @for fs_space in &filesystems {
+                (views::code_field(
+                    "Free space",
+                    &format!(
+                        "{} free of {} ({})",
+                        disk::human_bytes(fs_space.available_bytes),
+                        disk::human_bytes(fs_space.total_bytes),
+                        fs_space.path.display()
+                    ),
+                ))
+            }
+            (views::field("Run logs", &logs_summary))
+
+            // Loaded asynchronously so GET /settings never blocks if the Docker
+            // daemon is slow or unavailable.
+            div id="docker-usage" hx-get="/f/cache-usage" hx-trigger="load" hx-swap="innerHTML" {
+                p class="muted small" { "Checking Docker disk usage…" }
+            }
+
+            @match cache_result {
+                Some(Ok(report)) => {
+                    (views::alert(
+                        if report.has_failures() { "warn" } else { "ok" },
+                        &report.summary(),
+                    ))
+                    div class="table-scroll" {
+                        table {
+                            thead { tr {
+                                th { "Target" }
+                                th { "Status" }
+                                th { "Result" }
+                            } }
+                            tbody {
+                                @for step in &report.steps {
+                                    @let (badge_cls, badge_txt) = match step.status {
+                                        cache::StepStatus::Cleaned => ("badge-ok", "cleaned"),
+                                        cache::StepStatus::Skipped => ("badge-none", "skipped"),
+                                        cache::StepStatus::Failed => ("badge-fail", "failed"),
+                                    };
+                                    tr {
+                                        td { (step.label) }
+                                        td { span class={ "badge " (badge_cls) } { (badge_txt) } }
+                                        td class="small" { (step.detail) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    (views::alert("error", err))
+                }
+                None => {}
+            }
+
+            form method="post" action="/settings/clear-cache" class="form" {
+                fieldset {
+                    legend { "Clear cache" }
+                    (views::checkbox(
+                        "build_cache",
+                        true,
+                        "Docker build cache",
+                        Some("Runs `docker builder prune --all --force` to clear cached BuildKit layers."),
+                    ))
+                    (views::checkbox(
+                        "unused_docker",
+                        true,
+                        "Stopped containers, dangling images & unused networks",
+                        Some("Removes exited containers, untagged <none> images, and unused networks."),
+                    ))
+                    (views::checkbox(
+                        "all_images",
+                        false,
+                        "All unused Docker images (aggressive)",
+                        Some("Also removes tagged images not used by any container. Frees more space; the next deploy may re-pull or rebuild."),
+                    ))
+                    (views::checkbox(
+                        "run_logs",
+                        true,
+                        "Old & orphaned webhookr run logs",
+                        Some("Keeps active runs and the newest 50 run logs; removes older and orphaned log files."),
+                    ))
+                }
+                div class="form-actions" {
+                    button type="submit" class="button primary"
+                           hx-confirm="Clear the selected caches? Running containers and Docker volumes will not be touched." {
+                        "Clear cache"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// htmx fragment showing live `docker system df` usage.
+pub async fn cache_usage_fragment() -> Result<Markup, WebError> {
+    let snap = cache::inspect().await;
+    Ok(render_docker_usage(&snap))
+}
+
+fn render_docker_usage(snap: &cache::CacheSnapshot) -> Markup {
+    html! {
+        @if !snap.docker_available {
+            p class="hint" {
+                "Docker usage unavailable: "
+                (snap.docker_error.as_deref().unwrap_or("docker not reachable"))
+            }
+        } @else if snap.docker_rows.is_empty() {
+            p class="muted small" { "Docker reported no disk usage data." }
+        } @else {
+            div class="table-scroll" {
+                table {
+                    thead { tr {
+                        th { "Docker type" }
+                        th { "Active / Total" }
+                        th { "Size" }
+                        th { "Reclaimable" }
+                    } }
+                    tbody {
+                        @for row in &snap.docker_rows {
+                            tr {
+                                td { (row.kind) }
+                                td class="mono small" { (row.active) " / " (row.total_count) }
+                                td class="mono small" { (row.size) }
+                                td class="mono small" {
+                                    (row.reclaimable)
+                                    @if row.kind.eq_ignore_ascii_case("Local Volumes") {
+                                        " " span class="muted" { "(never pruned)" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p class="hint" {
+                "Estimated reclaimable (excluding volumes): "
+                strong { (disk::human_bytes(snap.estimated_reclaimable_bytes())) }
+            }
+        }
+    }
+}
+
+pub async fn clear_cache(Form(form): Form<ClearCacheForm>) -> Result<Response, WebError> {
+    let cfg = config::load_config()?;
+    let opts = clear_options_from_form(&form);
+    match cache::clear(&opts).await {
+        Ok(report) => {
+            let outcome = Ok(report);
+            Ok(views::page(
+                "Settings",
+                settings_body(
+                    &cfg,
+                    SettingsExtras {
+                        cache_result: Some(&outcome),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .into_response())
+        }
+        Err(error) => {
+            let outcome: Result<cache::ClearReport, String> = Err(format!("{error:#}"));
+            Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                views::page(
+                    "Settings",
+                    settings_body(
+                        &cfg,
+                        SettingsExtras {
+                            cache_result: Some(&outcome),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            )
+                .into_response())
+        }
     }
 }
 
@@ -595,7 +866,13 @@ pub async fn check_update() -> Result<Markup, WebError> {
     let checked = update::latest().await.map_err(|error| format!("{error:#}"));
     Ok(views::page(
         "Settings",
-        settings_body(&cfg, None, None, Some(&checked), None),
+        settings_body(
+            &cfg,
+            SettingsExtras {
+                checked: Some(&checked),
+                ..Default::default()
+            },
+        ),
     ))
 }
 
@@ -619,7 +896,13 @@ pub async fn telegram_test() -> Result<Markup, WebError> {
         .map_err(|error| format!("{error:#}"));
     Ok(views::page(
         "Settings",
-        settings_body(&cfg, None, None, None, Some(&tested)),
+        settings_body(
+            &cfg,
+            SettingsExtras {
+                tested: Some(&tested),
+                ..Default::default()
+            },
+        ),
     ))
 }
 
@@ -630,7 +913,13 @@ pub async fn self_update() -> Result<Response, WebError> {
             let notice = format!("Already running the published build: {}", build.label());
             Ok(views::page(
                 "Settings",
-                settings_body(&cfg, Some(&notice), None, None, None),
+                settings_body(
+                    &cfg,
+                    SettingsExtras {
+                        notice: Some(&notice),
+                        ..Default::default()
+                    },
+                ),
             )
             .into_response())
         }
@@ -653,18 +942,33 @@ pub async fn self_update() -> Result<Response, WebError> {
             );
             Ok(views::page(
                 "Settings",
-                settings_body(&cfg, Some(&notice), None, None, None),
+                settings_body(
+                    &cfg,
+                    SettingsExtras {
+                        notice: Some(&notice),
+                        ..Default::default()
+                    },
+                ),
             )
             .into_response())
         }
-        Err(error) => Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            views::page(
-                "Settings",
-                settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
-            ),
-        )
-            .into_response()),
+        Err(error) => {
+            let err = format!("{error:#}");
+            Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                views::page(
+                    "Settings",
+                    settings_body(
+                        &cfg,
+                        SettingsExtras {
+                            error: Some(&err),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            )
+                .into_response())
+        }
     }
 }
 
@@ -692,10 +996,10 @@ pub async fn github_keys_add(Form(form): Form<GithubKeyForm>) -> Result<Response
                 "Settings",
                 settings_body(
                     &cfg,
-                    None,
-                    Some("A GitHub access token is required."),
-                    None,
-                    None,
+                    SettingsExtras {
+                        error: Some("A GitHub access token is required."),
+                        ..Default::default()
+                    },
                 ),
             ),
         )
@@ -739,11 +1043,18 @@ pub async fn github_keys_add(Form(form): Form<GithubKeyForm>) -> Result<Response
         Ok(()) => Ok(Redirect::to("/settings").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
+            let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
                     "Settings",
-                    settings_body(&cfg, None, Some(&format!("{error:#}")), None, None),
+                    settings_body(
+                        &cfg,
+                        SettingsExtras {
+                            error: Some(&err),
+                            ..Default::default()
+                        },
+                    ),
                 ),
             )
                 .into_response())
@@ -1102,5 +1413,130 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(post_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn clear_cache_form_maps_checkboxes_to_options() {
+        let empty = super::ClearCacheForm {
+            build_cache: None,
+            unused_docker: None,
+            all_images: None,
+            run_logs: None,
+        };
+        assert!(!super::clear_options_from_form(&empty).any_enabled());
+
+        let default_checked = super::ClearCacheForm {
+            build_cache: Some("1".into()),
+            unused_docker: Some("1".into()),
+            all_images: None,
+            run_logs: Some("1".into()),
+        };
+        assert_eq!(
+            super::clear_options_from_form(&default_checked),
+            crate::cache::ClearOptions::default()
+        );
+
+        // Checking only all_images enables image pruning with all_images=true.
+        let images_only = super::ClearCacheForm {
+            build_cache: None,
+            unused_docker: None,
+            all_images: Some("1".into()),
+            run_logs: None,
+        };
+        let opts = super::clear_options_from_form(&images_only);
+        assert!(opts.unused_images);
+        assert!(opts.all_images);
+        assert!(!opts.build_cache);
+        assert!(!opts.unused_containers);
+        assert!(!opts.unused_networks);
+        assert!(!opts.run_logs);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn settings_page_renders_cache_card_and_clears_run_logs_via_post() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let _config_dir = crate::util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _state_dir = crate::util::STATE_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct UnsetDirs;
+        impl Drop for UnsetDirs {
+            fn drop(&mut self) {
+                std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+                std::env::remove_var("WEBHOOKR_CONFIG");
+                std::env::remove_var("WEBHOOKR_STATE_DIR");
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "webhookr-web-cache-{}",
+            crate::util::new_run_id()
+        ));
+        std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+        std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+        std::env::set_var("WEBHOOKR_STATE_DIR", root.join("state"));
+        let _unset = UnsetDirs;
+
+        config::save_config(&config::AppConfig::default()).unwrap();
+        let runs_dir = crate::state::runs_log_dir();
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        let orphan = runs_dir.join("orphan-run.log");
+        std::fs::write(&orphan, "stale build output").unwrap();
+
+        let rendered = super::index().await.unwrap().0;
+        assert!(rendered.contains("Disk &amp; cache"), "{rendered}");
+        assert!(rendered.contains("/settings/clear-cache"), "{rendered}");
+        assert!(rendered.contains("/f/cache-usage"), "{rendered}");
+
+        let app = crate::web::router(crate::web::AppState {
+            require_access_header: false,
+        });
+
+        // Empty selection is refused with 422.
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings/clear-cache")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(""))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Selecting run_logs deletes the orphaned log and returns 200 with summary.
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings/clear-cache")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("run_logs=1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("Reclaimed"), "{text}");
+        assert!(text.contains("Old webhookr run logs"), "{text}");
+        assert!(!orphan.exists(), "orphaned log should be deleted");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

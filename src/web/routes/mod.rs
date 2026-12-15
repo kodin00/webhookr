@@ -62,9 +62,11 @@ pub fn pages() -> Router<AppState> {
         .route("/runs/{run_id}/cancel", post(runs::cancel))
         .route("/settings", get(settings::index).post(settings::save))
         // POST, like every other state-changing route: the CSRF guard exempts
-        // GET, and a prefetched link must never replace the binary.
+        // GET, and a prefetched link must never replace the binary or prune
+        // Docker caches.
         .route("/settings/check-update", post(settings::check_update))
         .route("/settings/update", post(settings::self_update))
+        .route("/settings/clear-cache", post(settings::clear_cache))
         // POST even though it changes no state: the CSRF guard exempts GET,
         // and a prefetched link must not post to a Telegram chat.
         .route("/settings/telegram-test", post(settings::telegram_test))
@@ -112,6 +114,7 @@ pub fn pages() -> Router<AppState> {
 pub fn fragments() -> Router<AppState> {
     Router::new()
         .route("/f/projects", get(dashboard::projects_fragment))
+        .route("/f/cache-usage", get(settings::cache_usage_fragment))
         .route("/f/projects/{id}/secret", get(projects::reveal_secret))
         .route("/f/runs/{run_id}/log", get(runs::log_fragment))
         .route("/f/deploy-fields", get(projects::deploy_fields))

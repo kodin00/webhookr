@@ -1,4 +1,5 @@
 mod backup;
+mod cache;
 mod cli;
 mod config;
 mod disk;

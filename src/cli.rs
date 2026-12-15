@@ -6,7 +6,9 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
 use crate::backup;
+use crate::cache;
 use crate::config::{self, ProjectConfig};
+use crate::disk;
 use crate::executor;
 use crate::github;
 use crate::infisical;
@@ -333,6 +335,25 @@ pub enum Commands {
         /// Branch target whose database to dump (default: primary branch)
         #[arg(long)]
         branch: Option<String>,
+    },
+    /// Free VPS disk space by clearing Docker build cache, unused Docker resources, and old run logs
+    #[command(visible_alias = "prune", visible_alias = "clean")]
+    ClearCache {
+        /// Also remove all unused Docker images, not just dangling ones
+        #[arg(long, short = 'a')]
+        all: bool,
+        /// Only prune Docker build cache
+        #[arg(long, conflicts_with_all = ["docker_only", "logs_only"])]
+        build_cache_only: bool,
+        /// Only prune Docker caches and unused resources (skip webhookr run logs)
+        #[arg(long, conflicts_with_all = ["build_cache_only", "logs_only"])]
+        docker_only: bool,
+        /// Only prune old and orphaned webhookr run logs (skip Docker)
+        #[arg(long, conflicts_with_all = ["build_cache_only", "docker_only", "all"])]
+        logs_only: bool,
+        /// Inspect current disk and cache usage without deleting anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Replace this binary with the latest published build
     Update {
@@ -715,6 +736,13 @@ async fn handle(cmd: Commands) -> Result<()> {
             branch,
         } => cmd_rollback(id, to, no_db, yes, branch).await,
         Commands::Backup { id, branch } => cmd_backup(id, branch).await,
+        Commands::ClearCache {
+            all,
+            build_cache_only,
+            docker_only,
+            logs_only,
+            dry_run,
+        } => cmd_clear_cache(all, build_cache_only, docker_only, logs_only, dry_run).await,
         Commands::Update { check } => cmd_update(check).await,
         Commands::Version { offline } => cmd_version(offline).await,
     }
@@ -1159,6 +1187,23 @@ fn cmd_status() -> Result<()> {
             style.dim_pad("public domain:", 16),
             style.dim("not configured — run 'webhookr domain set <domain>'")
         ),
+    }
+    for fs_space in disk::monitored_filesystems() {
+        let free_str = disk::human_bytes(fs_space.available_bytes);
+        let total_str = disk::human_bytes(fs_space.total_bytes);
+        let formatted = if fs_space.available_bytes < disk::MIN_FREE_BYTES {
+            style.red(&format!("{free_str} free of {total_str} (disk full!)"))
+        } else if fs_space.available_bytes < disk::WARN_FREE_BYTES {
+            style.yellow(&format!("{free_str} free of {total_str} (low)"))
+        } else {
+            format!("{free_str} free of {total_str}")
+        };
+        println!(
+            "  {} {} {}",
+            style.dim_pad("disk space:", 16),
+            formatted,
+            style.dim(&format!("({})", fs_space.path.display()))
+        );
     }
 
     if cfg.projects.is_empty() {
@@ -2923,6 +2968,128 @@ async fn cmd_github_key_test(target: Option<String>, id: Option<String>) -> Resu
     Ok(())
 }
 
+fn build_clear_options(
+    all: bool,
+    build_cache_only: bool,
+    docker_only: bool,
+    logs_only: bool,
+) -> cache::ClearOptions {
+    if build_cache_only {
+        cache::ClearOptions::build_cache_only()
+    } else if docker_only {
+        cache::ClearOptions::docker_only(all)
+    } else if logs_only {
+        cache::ClearOptions::logs_only()
+    } else if all {
+        cache::ClearOptions::aggressive()
+    } else {
+        cache::ClearOptions::default()
+    }
+}
+
+async fn cmd_clear_cache(
+    all: bool,
+    build_cache_only: bool,
+    docker_only: bool,
+    logs_only: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let style = Style::stdout();
+    let opts = build_clear_options(all, build_cache_only, docker_only, logs_only);
+
+    if dry_run {
+        let snap = cache::inspect().await;
+        println!("{}", style.bold("webhookr disk & cache usage (dry run)"));
+        for fs_space in &snap.filesystems {
+            println!(
+                "  {} {} free of {} {}",
+                style.dim_pad("filesystem:", 16),
+                disk::human_bytes(fs_space.available_bytes),
+                disk::human_bytes(fs_space.total_bytes),
+                style.dim(&format!("({})", fs_space.path.display()))
+            );
+        }
+
+        println!();
+        println!("{}", style.bold("Docker usage"));
+        if snap.docker_available {
+            if snap.docker_rows.is_empty() {
+                println!("  {}", style.dim("no Docker usage data reported"));
+            } else {
+                println!(
+                    "  {} {} {} {}",
+                    style.dim_pad("TYPE", 16),
+                    style.dim_pad("COUNT", 12),
+                    style.dim_pad("SIZE", 12),
+                    style.dim("RECLAIMABLE")
+                );
+                for row in &snap.docker_rows {
+                    let count = format!("{}/{} active", row.active, row.total_count);
+                    let note = if row.kind.eq_ignore_ascii_case("Local Volumes") {
+                        format!("{} {}", row.reclaimable, style.dim("(never pruned)"))
+                    } else {
+                        row.reclaimable.clone()
+                    };
+                    println!(
+                        "  {:<16} {:<12} {:<12} {}",
+                        row.kind, count, row.size, note
+                    );
+                }
+            }
+        } else {
+            let reason = snap
+                .docker_error
+                .as_deref()
+                .unwrap_or("docker unavailable");
+            println!("  {} {reason}", style.warn_tag());
+        }
+
+        println!();
+        println!("{}", style.bold("Webhookr run logs"));
+        println!(
+            "  {} {} file(s), {} total ({} reclaimable across {} old/orphaned file(s))",
+            style.dim_pad("run logs:", 16),
+            snap.run_logs.total_files,
+            disk::human_bytes(snap.run_logs.total_bytes),
+            disk::human_bytes(snap.run_logs.reclaimable_bytes),
+            snap.run_logs.reclaimable_files
+        );
+
+        println!();
+        println!(
+            "  {} ~{} estimated reclaimable (excluding Docker volumes)",
+            style.dim_pad("estimate:", 16),
+            style.cyan(&disk::human_bytes(snap.estimated_reclaimable_bytes()))
+        );
+        println!(
+            "  {}",
+            style.dim(
+                "dry run: nothing was deleted. Running containers and Docker volumes are never removed."
+            )
+        );
+        return Ok(());
+    }
+
+    println!("{}", style.bold("clearing caches..."));
+    let report = cache::clear(&opts).await?;
+    for step in &report.steps {
+        let tag = match step.status {
+            cache::StepStatus::Cleaned => style.ok_tag(),
+            cache::StepStatus::Skipped => style.dim("[--]"),
+            cache::StepStatus::Failed => style.err_tag(),
+        };
+        println!("  {tag} {:<26} {}", step.label, step.detail);
+    }
+
+    println!();
+    if report.has_failures() {
+        println!("{} {}", style.warn_tag(), report.summary());
+        bail!("one or more cache cleanup steps failed");
+    }
+    println!("{} {}", style.ok_tag(), report.summary());
+    Ok(())
+}
+
 use crate::config::webhook_url;
 
 #[cfg(test)]
@@ -3691,5 +3858,59 @@ mod tests {
 
         // cloudflare subcommand has been removed
         assert!(Cli::try_parse_from(["webhookr", "cloudflare", "--api-token", "t"]).is_err());
+    }
+
+    #[test]
+    fn clap_parses_clear_cache_flags_and_aliases() {
+        for name in ["clear-cache", "prune", "clean"] {
+            let Commands::ClearCache {
+                all,
+                build_cache_only,
+                docker_only,
+                logs_only,
+                dry_run,
+            } = parse(&["webhookr", name])
+            else {
+                panic!("expected clear-cache for {name}");
+            };
+            assert!(!all);
+            assert!(!build_cache_only);
+            assert!(!docker_only);
+            assert!(!logs_only);
+            assert!(!dry_run);
+        }
+
+        let Commands::ClearCache { all, dry_run, .. } =
+            parse(&["webhookr", "clear-cache", "--all", "--dry-run"])
+        else {
+            panic!("expected clear-cache --all --dry-run");
+        };
+        assert!(all);
+        assert!(dry_run);
+        assert_eq!(
+            build_clear_options(true, false, false, false),
+            cache::ClearOptions::aggressive()
+        );
+        assert_eq!(
+            build_clear_options(false, true, false, false),
+            cache::ClearOptions::build_cache_only()
+        );
+        assert_eq!(
+            build_clear_options(true, false, true, false),
+            cache::ClearOptions::docker_only(true)
+        );
+        assert_eq!(
+            build_clear_options(false, false, false, true),
+            cache::ClearOptions::logs_only()
+        );
+
+        // Mutually exclusive scope flags are rejected by clap.
+        assert!(
+            Cli::try_parse_from(["webhookr", "clear-cache", "--docker-only", "--logs-only"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["webhookr", "clear-cache", "--logs-only", "--all"]).is_err()
+        );
     }
 }

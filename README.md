@@ -145,6 +145,7 @@ Run `webhookr --help` for the same list.
 | `webhookr run <ID> [--no-pull] [--branch <BRANCH>]` | Pull the latest source, then run the deployment; `--no-pull` deploys the checkout as-is (`--id <ID>` also supported). |
 | `webhookr rollback <ID> [--to <RUN-OR-SHA>] [--no-db] [--yes]` | Roll a project back to a past successful run — the most recent, or the run id / commit sha `--to` names. `--no-db` skips the database restore; prompts unless `--yes`. |
 | `webhookr backup <ID>` | Dump the project's database right now, outside any deploy run — the same dump a pre-deploy backup takes. |
+| `webhookr clear-cache [--all] [--build-cache-only\|--docker-only\|--logs-only] [--dry-run]` | Free VPS disk space by pruning Docker build cache, stopped containers, unused images/networks, and old run logs (aliases: `prune`, `clean`). Never touches running containers or Docker volumes. |
 | `webhookr github-key list\|add\|remove\|test` | Manage shared GitHub personal access tokens from the CLI (alias: `gh-key`). |
 | `webhookr secrets list\|set\|get\|unset\|import\|source --id <ID> [...]` | Manage the project's deploy secrets and their Infisical source; see [Deploy secrets](#deploy-secrets). |
 | `webhookr infisical list\|add\|remove\|test` | Manage Infisical connections (Machine Identities); see [Deploy secrets](#deploy-secrets). |
@@ -495,7 +496,7 @@ webhookr serve --web --web-port 9001    # then browse http://127.0.0.1:9001
 | `/projects/new`, `/projects/{id}/edit` | The whole project form on one page, with a server-side directory picker for the checkout path and working directory. |
 | `/projects/{id}` | Config, webhook URL, reveal-on-click secret, recent runs. |
 | `/runs`, `/runs/{id}` | Run history and a log view that streams while a deploy is running, then stops polling by itself. |
-| `/settings` | Listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, and the running build with an update button. |
+| `/settings` | Listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, Disk & cache cleanup, and the running build with an update button. |
 | `/webhook/{id}` | The webhook receiver, on this same port. Not behind CSRF checks — it authenticates with the project secret instead. |
 
 Requests that change anything are rejected unless the browser reports them as
@@ -525,7 +526,26 @@ the `listen` address, `web ui` address/port (`[on]`/`[off]`), and `domain`.
 | `g` | Set or clear the public domain |
 | `w` | Toggle the web admin UI, change Web UI or webhook port/address, or set domain |
 | `v` | Update webhookr to the published build |
+| `c` | Clear VPS cache (Docker build cache, unused Docker resources, old run logs) |
 | `q` | Quit |
+
+## Clearing VPS cache
+
+Repeated Docker builds accumulate BuildKit build cache, dangling `<none>`
+images, stopped containers, unused networks, and old per-run log files. Free up
+disk space from the CLI, TUI (`c`), or Web Admin UI (**Settings → Disk & cache**):
+
+```bash
+webhookr clear-cache --dry-run      # inspect Docker & run-log usage without deleting
+webhookr clear-cache                # prune build cache, stopped containers, dangling images, unused networks & old run logs
+webhookr clear-cache --all          # also remove all unused tagged Docker images
+webhookr clear-cache --build-cache-only
+webhookr clear-cache --docker-only  # skip webhookr run logs
+webhookr clear-cache --logs-only    # skip Docker
+```
+
+Running containers and Docker volumes are **never** removed. Webhookr also keeps
+the logs for any currently running deploy plus the newest 50 runs.
 
 ## Configuring a GitHub webhook
 
