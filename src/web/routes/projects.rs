@@ -31,30 +31,43 @@ fn load_project(id: &str) -> Result<(config::AppConfig, ProjectConfig), WebError
 
 pub async fn list() -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
+    let latest = state::latest_by_project();
     let body = html! {
         section class="page-head" {
             h1 { "Projects" }
             a class="button primary" href="/projects/new" { "Add project" }
         }
-        section class="card" {
-            @if cfg.projects.is_empty() {
-                p class="muted" { "No projects configured yet." }
-            } @else {
+        @if cfg.projects.is_empty() {
+            section class="card empty" {
+                p { "No projects configured yet. Add one to get its webhook URL." }
+            }
+        } @else {
+            section class="card flush" {
                 div class="table-scroll" {
                     table {
                         thead { tr {
-                            th { "Name" } th { "Branch" } th { "Deployment" }
-                            th { "Verify" } th { "Webhook URL" }
+                            th { "Name" } th { "Last run" } th { "Branch" } th { "Deployment" }
+                            th { "Webhook URL" }
                         } }
                         tbody {
                             @for project in &cfg.projects {
+                                @let url = config::webhook_url(&cfg, &project.id);
+                                @let run = latest.get(&project.id);
                                 tr {
                                     td { a href={ "/projects/" (project.id) } { (project.name) } }
+                                    td class="nowrap" {
+                                        (views::status_badge(run))
+                                        @if let Some(run) = run {
+                                            " " span class="muted small" { (views::when(&run.started_at)) }
+                                        }
+                                    }
                                     td class="mono" { (project.branch_names().join(", ")) }
                                     td { (project.preset_label()) }
-                                    td class="mono" { (project.verify_mode) }
-                                    td class="mono small" {
-                                        (config::webhook_url(&cfg, &project.id))
+                                    td {
+                                        div class="copy-row" {
+                                            span class="mono" { (url) }
+                                            (views::copy_button(&url))
+                                        }
                                     }
                                 }
                             }
@@ -64,7 +77,7 @@ pub async fn list() -> Result<Markup, WebError> {
             }
         }
     };
-    Ok(views::page("Projects", body))
+    Ok(views::page(views::Nav::Projects, "Projects", body))
 }
 
 pub async fn detail(
@@ -91,14 +104,8 @@ pub(crate) async fn detail_body(
     let runs: Vec<_> = state::load_runs()
         .into_iter()
         .filter(|r| r.project_id == id)
-        .take(10)
+        .take(views::HISTORY_RUNS)
         .collect();
-    // The in-flight run, if any — so the Deploy card can offer to stop it
-    // without a separate lookup, and the lock state on the page is the truth.
-    let running = runs
-        .iter()
-        .find(|r| r.status == "running")
-        .map(|r| r.id.clone());
     let hook_url = config::webhook_url(&cfg, &project.id);
     // Which branch the shared worktree sits on right now — `Some("")` is a
     // detached HEAD (a rollback), `None` no checkout yet.
@@ -170,280 +177,258 @@ pub(crate) async fn detail_body(
         .map(|(value, text)| (value.as_str(), text.as_str()))
         .collect();
 
+    let running = runs.iter().any(|r| r.status == "running");
+    let latest = runs.first();
+    let history: Vec<&state::RunRecord> = runs.iter().collect();
+    // GitHub's own page for adding the hook, when the repository is there.
+    let github_hooks = crate::github::parse_repo(&project.repository)
+        .filter(|repo| repo.host == "github.com")
+        .map(|repo| format!("https://github.com/{}/{}/settings/hooks", repo.owner, repo.repo));
+
+    // Every form that re-renders this page with an error lives on the Secrets
+    // tab, so an error opens there, beside the form it is about.
+    let tab = if error.is_some() {
+        "secrets"
+    } else if backup_started {
+        "backups"
+    } else {
+        "runs"
+    };
+    let mut tabs = vec![("runs", "Runs")];
+    if !project.branches.is_empty() {
+        tabs.push(("branches", "Branches"));
+    }
+    tabs.extend([
+        ("webhook", "Webhook"),
+        ("secrets", "Secrets"),
+        ("backups", "Backups"),
+        ("configuration", "Configuration"),
+    ]);
+
     let body = html! {
         section class="page-head" {
-            h1 { (project.name) }
-            div class="head-actions" {
-                a class="button" href={ "/projects/" (project.id) "/edit" } { "Edit" }
-                a class="button danger" href={ "/projects/" (project.id) "/delete" } { "Delete" }
-            }
-        }
-        @if let Some(error) = error { (views::alert("error", error)) }
-
-        section class="card" {
-            h2 { "Deploy" @if !project.branches.is_empty() { " " span class="mono small muted" { (project.branch) } } }
-            @if !project.branches.is_empty() {
-                p class="hint" {
-                    "Worktree is on "
-                    @match checked_out.as_deref() {
-                        Some("") => { "a detached commit (rollback)" }
-                        Some(branch) => { span class="mono" { (branch) } }
-                        None => { "nothing yet (not cloned)" }
+            div {
+                h1 { (project.name) (views::status_badge(latest)) }
+                p class="meta" {
+                    @if let Some(run) = latest {
+                        span { "Last run " (views::when(&run.started_at)) }
+                    } @else {
+                        span { "Not deployed yet" }
                     }
-                    ". Redeploy switches to the branch's last-pulled code without fetching."
+                    span class="mono" { (project.branch) }
+                    span { (project.preset_label()) }
                 }
             }
             div class="actions" {
-                form method="post" action={ "/projects/" (project.id) "/update-app" } {
-                    button type="submit" class="button primary" { "Pull & deploy" }
-                }
-                form method="post" action={ "/projects/" (project.id) "/deploy" } {
-                    button type="submit" class="button" { "Redeploy without pulling" }
-                }
-                @if let Some(run_id) = &running {
+                @if running {
                     form method="post" action={ "/projects/" (project.id) "/cancel" }
-                         hx-confirm="Cancel the running deploy? The process will be killed." {
-                        button type="submit" class="button danger" { "Cancel running" }
+                         data-confirm="Cancel the running deploy? The process will be killed." {
+                        button type="submit" class="button danger" { "Cancel run" }
                     }
                     // A direct link so the operator can watch the run they are
                     // about to stop, without navigating through the run list.
-                    a class="button" href={ "/runs/" (run_id) } { "View live run" }
+                    @if let Some(run) = runs.iter().find(|r| r.status == "running") {
+                        a class="button primary" href={ "/runs/" (run.id) } { "View live run" }
+                    }
+                } @else {
+                    form method="post" action={ "/projects/" (project.id) "/deploy" } {
+                        button type="submit" class="button" title="Deploy again without pulling" { "Redeploy" }
+                    }
+                    form method="post" action={ "/projects/" (project.id) "/update-app" } {
+                        button type="submit" class="button primary" { "Pull & deploy" }
+                    }
                 }
             }
         }
+        @if let Some(error) = error { (views::alert("error", error)) }
+        (views::history(&history, true))
+        (views::tabs(tab, &tabs))
+
+        (views::panel(tab, "runs", html! {
+            section class="card flush" {
+                @if runs.is_empty() {
+                    p class="muted pad" {
+                        "No runs yet. Deploy now, or set up the webhook so a push does it."
+                    }
+                } @else {
+                    ul class="run-list" {
+                        @for run in runs.iter().take(10) {
+                            li {
+                                (views::status_badge(Some(run)))
+                                a class="run-result" href={ "/runs/" (run.id) } {
+                                    @if run.message.is_empty() { "View log" } @else { (run.message) }
+                                }
+                                span class="meta" {
+                                    span class="mono" { (views::run_branch(run, &project)) }
+                                    @if let Some(author) = run.author.as_deref() {
+                                        span { (author) }
+                                    }
+                                    @if let Some(trigger) = run.triggered_by.as_deref() {
+                                        span { (trigger) }
+                                    }
+                                    @if run.status != "running" { span { (views::duration(run)) } }
+                                    (views::when(&run.started_at))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if !runs.is_empty() {
+                p { a href={ "/runs?project=" (project.id) } { "All runs of this project" } }
+            }
+        }))
 
         @if !project.branches.is_empty() {
+            (views::panel(tab, "branches", html! {
+                section class="card" {
+                    h2 { "Branches" }
+                    p class="hint" {
+                        "One checkout and one webhook URL; a delivery for each branch checks it "
+                        "out here and deploys with that branch's settings. The worktree is on "
+                        @match checked_out.as_deref() {
+                            Some("") => { "a detached commit (rollback)" }
+                            Some(branch) => { span class="mono" { (branch) } }
+                            None => { "nothing yet (not cloned)" }
+                        }
+                        ". Redeploy switches to a branch's last-pulled code without fetching."
+                    }
+                    @for target in &targets {
+                        div class="entry" {
+                            div class="entry-head" {
+                                h3 {
+                                    span class="mono" { (target.branch) }
+                                    @if project.is_primary_branch(&target.branch) {
+                                        span class="badge badge-none" { "primary" }
+                                    }
+                                    @if checked_out.as_deref() == Some(target.branch.as_str()) {
+                                        span class="badge badge-none" title="The shared worktree is on this branch" { "checked out" }
+                                    }
+                                }
+                                div class="actions" {
+                                    form method="post"
+                                         action={ "/projects/" (project.id) "/deploy" (branch_qs(&project, &target.branch)) } {
+                                        button type="submit" class="button small"
+                                               title="Deploy this branch's last-pulled code without fetching; switches the worktree to it if needed" { "Redeploy" }
+                                    }
+                                    form method="post"
+                                         action={ "/projects/" (project.id) "/update-app" (branch_qs(&project, &target.branch)) } {
+                                        button type="submit" class="button small primary" { "Pull & deploy" }
+                                    }
+                                }
+                            }
+                            (views::field("Deployment", target.preset_label()))
+                            @if target.uses_compose() {
+                                (views::code_field("Compose file", &target.compose_file))
+                                (views::code_field(
+                                    "Compose project",
+                                    if target.compose_project.trim().is_empty() { "default" } else { &target.compose_project },
+                                ))
+                            }
+                            @if !target.working_dir.trim().is_empty() {
+                                (views::code_field("Working directory", &target.working_dir))
+                            }
+                            @if !target.env_file.trim().is_empty() {
+                                (views::code_field("Env file", &target.env_file))
+                            }
+                            div class="field" {
+                                span class="field-label" { "Runs" }
+                                pre class="field-value log cmd-preview" { (config::deploy_command_preview(target)) }
+                            }
+                        }
+                    }
+                }
+            }))
+        }
+
+        (views::panel(tab, "webhook", html! {
             section class="card" {
-                h2 { "Branches" }
+                h2 { "Webhook" }
+                div class="field" {
+                    span class="field-label" { "Payload URL" }
+                    span class="field-value copy-row" {
+                        code class="mono" { (hook_url) }
+                        (views::copy_button(&hook_url))
+                    }
+                }
+                (views::field("Verification", verify_label(&project.verify_mode)))
+                (views::field("Triggers", &project.triggers_label()))
+
+                @if project.status_reports {
+                    (views::code_field("Commit status", &project.effective_status_context()))
+                    @if let Some(problem) = cfg.status_report_problem(&project) {
+                        div class="field" {
+                            span class="field-label" {}
+                            span class="field-value warn-inline" { (problem) }
+                        }
+                    }
+                } @else {
+                    (views::field("Commit status", "not reported"))
+                }
+
+                div class="field" {
+                    span class="field-label" { "Secret" }
+                    span class="field-value" {
+                        // Kept out of the initial HTML so it is not sitting in a
+                        // page left open on a second screen.
+                        span id="secret" class="mono" { "••••••••••••" }
+                        button class="button small"
+                            hx-get={ "/f/projects/" (project.id) "/secret" }
+                            hx-target="#secret" hx-swap="outerHTML" { "Reveal" }
+                    }
+                }
+
+                @if let Some(url) = &github_hooks {
+                    p {
+                        a class="button" href=(url) target="_blank" rel="noreferrer" { "Open GitHub webhook settings" }
+                        span class="hint" {
+                            "Choose “Add webhook”, paste the payload URL and secret, and set the content type to application/json."
+                        }
+                    }
+                }
+
+                details {
+                    summary { "Example request" }
+                    pre class="log" { (curl_example(&project, &hook_url)) }
+                }
+
+                form method="post" action={ "/projects/" (project.id) "/secret/rotate" }
+                     data-confirm="Rotate this secret? The old one stops working immediately." {
+                    button type="submit" class="button danger small" { "Rotate secret" }
+                }
+            }
+        }))
+
+        (views::panel(tab, "secrets", html! {
+            section class="card" {
+                h2 { "Secrets" }
                 p class="hint" {
-                    "One checkout and one webhook URL; a delivery for each branch checks it "
-                    "out here and deploys with that branch's settings."
+                    "Deploy secrets: environment values injected into every run of \
+                     this project and its branches. Values are never shown here — \
+                     the run log names them and redacts them everywhere else."
                 }
-                div class="table-scroll" {
-                    table {
-                        thead { tr {
-                            th { "Branch" } th { "Deployment" } th { "Compose file / command" }
-                            th { "Working directory" } th { "Env file" } th { "Compose project" } th { "Command" } th {}
-                        } }
-                        tbody {
-                            @for target in &targets {
-                                @let primary = project.is_primary_branch(&target.branch);
-                                tr {
-                                    td class="mono" {
-                                        (target.branch)
-                                        @if primary { " " span class="badge badge-none" { "primary" } }
-                                        @if checked_out.as_deref() == Some(target.branch.as_str()) {
-                                            " " span class="badge badge-ok" title="The shared worktree is on this branch" { "checked out" }
-                                        }
-                                    }
-                                    td { (target.preset_label()) }
-                                    td class="mono small" {
-                                        @if target.uses_compose() { (target.compose_file) } @else { (target.command) }
-                                    }
-                                    td class="mono small" {
-                                        @if target.working_dir.trim().is_empty() { "—" } @else { (target.working_dir) }
-                                    }
-                                    td class="mono small" {
-                                        @if target.env_file.trim().is_empty() { "—" } @else { (target.env_file) }
-                                    }
-                                    td class="mono small" {
-                                        @if target.compose_project.trim().is_empty() { "default" } @else { (target.compose_project) }
-                                    }
-                                    td { pre class="log cmd-preview" { (config::deploy_command_preview(target)) } }
-                                    td {
-                                        div class="actions" {
-                                            form method="post"
-                                                 action={ "/projects/" (project.id) "/update-app" (branch_qs(&project, &target.branch)) } {
-                                                button type="submit" class="button small primary" { "Pull & deploy" }
+                @if let Some(secrets) = project_secrets {
+                    @if !secrets.entries.is_empty() {
+                        div class="table-scroll" {
+                            table {
+                                thead { tr {
+                                    th { "Key" } th { "Source" } th { "Updated" } th {}
+                                } }
+                                tbody {
+                                    @for (key, entry) in &secrets.entries {
+                                        tr {
+                                            td class="mono" { (key) }
+                                            td { (secret_source_badge(entry.source)) }
+                                            td class="mono small" title=(entry.updated_at) {
+                                                (views::jakarta_time(&entry.updated_at))
                                             }
-                                            form method="post"
-                                                 action={ "/projects/" (project.id) "/deploy" (branch_qs(&project, &target.branch)) } {
-                                                button type="submit" class="button small"
-                                                       title="Deploy this branch's last-pulled code without fetching; switches the worktree to it if needed" { "Redeploy" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        section class="card" {
-            h2 { "Configuration" }
-            (views::code_field("ID", &project.id))
-            (views::code_field("Path", &project.path))
-            @if !project.working_dir.trim().is_empty() {
-                (views::code_field("Working directory", &project.working_dir))
-            }
-            @if !project.repository.is_empty() {
-                (views::code_field("Repository", &project.repository))
-                (views::field("GitHub key", credentials))
-            }
-            (views::code_field("Branch", &project.branch))
-            (views::field("Deployment", project.preset_label()))
-            @if project.uses_compose() {
-                (views::code_field("Compose file", &project.compose_file))
-                @if !project.compose_profiles.is_empty() {
-                    (views::code_field("Profiles", &project.compose_profiles.join(", ")))
-                }
-                @if !project.env_file.trim().is_empty() {
-                    (views::code_field("Env file", &project.env_file))
-                }
-                @if !project.compose_project.trim().is_empty() {
-                    (views::code_field("Compose project", &project.compose_project))
-                }
-            }
-            div class="field" {
-                span class="field-label" { "Runs" }
-                span class="field-value" {
-                    pre class="log cmd-preview" { (config::deploy_command_preview(&project)) }
-                }
-            }
-        }
-
-        section class="card" {
-            h2 { "Database & backups" }
-            (views::field("Database", &database_label))
-            (views::field("Pre-deploy backups", &backups_label))
-            @if backup_started {
-                // The dump runs in the background, so the list below cannot
-                // have changed yet — say so instead of looking like a no-op.
-                p class="warn-inline" {
-                    "Manual backup started — it appears in the list below when the dump "
-                    "finishes (failures are narrated in manual.log under the project's "
-                    "backups directory)."
-                }
-            }
-            div class="actions" {
-                @if database.is_some() {
-                    form method="post" action={ "/projects/" (project.id) "/backup" } {
-                        button type="submit" class="button small" {
-                            "Back up now"
-                            @if !project.branches.is_empty() { " (" (project.branch) ")" }
-                        }
-                    }
-                }
-                @for (branch, has_db) in &branch_databases {
-                    @if *has_db {
-                        form method="post"
-                             action={ "/projects/" (project.id) "/backup" (branch_qs(&project, branch)) } {
-                            button type="submit" class="button small" { "Back up now (" (branch) ")" }
-                        }
-                    }
-                }
-            }
-            @if backups.is_empty() {
-                p class="muted" {
-                    "No backups yet — the next deploy with backups on takes one"
-                    @if database.is_none() {
-                        " (none will be taken until a database is detected or configured)"
-                    }
-                    "."
-                }
-            } @else {
-                div class="table-scroll" {
-                    table {
-                        thead { tr {
-                            th { "Saved" } th { "Engine" } th { "Taken" } th { "File" } th { "Size" }
-                        } }
-                        tbody {
-                            @for backup in &backups {
-                                tr {
-                                    td class="mono small" title=(backup.created_at) {
-                                        (views::jakarta_time(&backup.created_at))
-                                    }
-                                    td class="small" { (backup.kind) }
-                                    td class="small" {
-                                        (backup.label)
-                                        @if !backup.before_run.is_empty() {
-                                            " — "
-                                            // The run whose undo restores this
-                                            // dump; one hop to see what it was.
-                                            a href={ "/runs/" (backup.before_run) } { "view run" }
-                                        }
-                                    }
-                                    td class="mono small" { (backup.file) }
-                                    td class="mono small" { (human_size(backup.size)) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        section class="card" {
-            h2 { "Webhook" }
-            (views::code_field("URL", &hook_url))
-            (views::field("Verification", verify_label(&project.verify_mode)))
-            (views::field("Triggers", &project.triggers_label()))
-
-            @if project.status_reports {
-                (views::code_field("Commit status", &project.effective_status_context()))
-                @if let Some(problem) = cfg.status_report_problem(&project) {
-                    div class="field" {
-                        span class="field-label" {}
-                        span class="field-value warn-inline" { (problem) }
-                    }
-                }
-            } @else {
-                (views::field("Commit status", "not reported"))
-            }
-
-            div class="field" {
-                span class="field-label" { "Secret" }
-                span class="field-value" {
-                    // Kept out of the initial HTML so it is not sitting in a
-                    // page left open on a second screen.
-                    span id="secret" class="mono" { "••••••••••••" }
-                    button class="button small"
-                        hx-get={ "/f/projects/" (project.id) "/secret" }
-                        hx-target="#secret" hx-swap="outerHTML" { "Reveal" }
-                }
-            }
-
-            details {
-                summary { "Example request" }
-                pre class="log" { (curl_example(&project, &hook_url)) }
-            }
-
-            form method="post" action={ "/projects/" (project.id) "/secret/rotate" }
-                 hx-confirm="Rotate this secret? The old one stops working immediately." {
-                button type="submit" class="button danger small" { "Rotate secret" }
-            }
-        }
-
-        section class="card" {
-            h2 { "Secrets" }
-            p class="hint" {
-                "Deploy secrets: environment values injected into every run of \
-                 this project and its branches. Values are never shown here — \
-                 the run log names them and redacts them everywhere else."
-            }
-            @if let Some(secrets) = project_secrets {
-                @if !secrets.entries.is_empty() {
-                    div class="table-scroll" {
-                        table {
-                            thead { tr {
-                                th { "Key" } th { "Source" } th { "Updated" } th {}
-                            } }
-                            tbody {
-                                @for (key, entry) in &secrets.entries {
-                                    tr {
-                                        td class="mono" { (key) }
-                                        td { (secret_source_badge(entry.source)) }
-                                        td class="mono small" title=(entry.updated_at) {
-                                            (views::jakarta_time(&entry.updated_at))
-                                        }
-                                        td {
-                                            form method="post"
-                                                 action={ "/projects/" (project.id) "/secrets/" (key) "/delete" } {
-                                                button type="submit" class="button small danger"
-                                                       hx-confirm="Delete this secret?" {
-                                                    "Delete"
+                                            td {
+                                                form method="post"
+                                                     action={ "/projects/" (project.id) "/secrets/" (key) "/delete" } {
+                                                    button type="submit" class="button small danger"
+                                                           data-confirm="Delete this secret?" {
+                                                        "Delete"
+                                                    }
                                                 }
                                             }
                                         }
@@ -451,158 +436,255 @@ pub(crate) async fn detail_body(
                                 }
                             }
                         }
+                    } @else {
+                        p class="muted" { "No secrets stored yet." }
                     }
                 } @else {
                     p class="muted" { "No secrets stored yet." }
                 }
-            } @else {
-                p class="muted" { "No secrets stored yet." }
-            }
 
-            form method="post" action={ "/projects/" (project.id) "/secrets" } class="form" {
-                fieldset {
-                    legend { "Set a secret" }
-                    label {
-                        span { "Key" }
-                        input type="text" name="key" class="mono" required
-                              placeholder="DB_PASSWORD";
-                        span class="hint" {
-                            "Environment-variable style: letters, digits and '_' \
-                             starting with a letter or '_'. WEBHOOKR_* is reserved."
+                form method="post" action={ "/projects/" (project.id) "/secrets" } class="form" {
+                    fieldset {
+                        legend { "Set a secret" }
+                        label {
+                            span { "Key" }
+                            input type="text" name="key" class="mono" required
+                                  placeholder="DB_PASSWORD";
+                            span class="hint" {
+                                "Environment-variable style: letters, digits and '_' \
+                                 starting with a letter or '_'. WEBHOOKR_* is reserved."
+                            }
+                        }
+                        label {
+                            span { "Value" }
+                            textarea name="value" rows="3" required {}
+                            span class="hint" {
+                                "Stored as typed and never shown again — set it again to change it."
+                            }
                         }
                     }
-                    label {
-                        span { "Value" }
-                        textarea name="value" rows="3" required {}
-                        span class="hint" {
-                            "Stored as typed and never shown again — set it again to change it."
-                        }
+                    div class="form-actions" {
+                        button type="submit" class="button primary" { "Set secret" }
                     }
                 }
-                div class="form-actions" {
-                    button type="submit" class="button primary" { "Set secret" }
-                }
-            }
 
-            @match project_secrets.and_then(|s| s.last_import.as_ref()) {
-                Some(info) => {
-                    (views::code_field(
-                        "Last import",
-                        &format!(
-                            "{} — imported {}, removed {}",
-                            views::jakarta_time(&info.at),
-                            info.imported,
-                            info.removed
-                        ),
-                    ))
-                    @if !info.skipped.is_empty() {
-                        (views::field("Skipped", &info.skipped.join(", ")))
-                    }
-                    @if let Some(error) = &info.error {
-                        p class="warn-inline" { (error) }
-                    }
-                }
-                None => {}
-            }
-
-            @if project.infisical.is_configured() {
-                div class="actions" {
-                    form method="post" action={ "/projects/" (project.id) "/secrets/import" } {
-                        button type="submit" class="button" { "Import from Infisical" }
-                    }
-                }
-                @if let Some(problem) = cfg.infisical_problem(&project) {
-                    p class="warn-inline" { (problem) }
-                }
-            }
-
-            form method="post" action={ "/projects/" (project.id) "/infisical" } class="form" {
-                fieldset {
-                    legend { "Infisical source" }
-                    span class="hint" {
-                        "Import the project's deploy secrets from Infisical. Every \
-                         branch shares this source; manual values always win over \
-                         imported ones."
-                    }
-                    label {
-                        span { "Connection" }
-                        (views::dropdown(
-                            "connection_id",
-                            &project.infisical.connection_id,
-                            &connection_options,
+                @match project_secrets.and_then(|s| s.last_import.as_ref()) {
+                    Some(info) => {
+                        (views::code_field(
+                            "Last import",
+                            &format!(
+                                "{} — imported {}, removed {}",
+                                views::jakarta_time(&info.at),
+                                info.imported,
+                                info.removed
+                            ),
                         ))
-                        span class="hint" {
-                            "\"none\" clears the source. Connections are managed \
-                             under Settings → Infisical."
+                        @if !info.skipped.is_empty() {
+                            (views::field("Skipped", &info.skipped.join(", ")))
+                        }
+                        @if let Some(error) = &info.error {
+                            p class="warn-inline" { (error) }
                         }
                     }
-                    label {
-                        span { "Infisical project id" span class="optional" { "required when a connection is set" } }
-                        input type="text" name="project_id" class="mono"
-                              value=(project.infisical.project_id);
-                    }
-                    label {
-                        span { "Environment" span class="optional" { "required when a connection is set" } }
-                        input type="text" name="environment" value=(project.infisical.environment)
-                              placeholder="prod";
-                        span class="hint" { "The environment slug inside the Infisical project." }
-                    }
-                    label {
-                        span { "Secret path" }
-                        input type="text" name="secret_path" value=(project.infisical.secret_path)
-                              placeholder="/" required;
-                        span class="hint" { "Folder the secrets are read from; \"/\" is the project root." }
-                    }
-                    (views::checkbox(
-                        "recursive",
-                        project.infisical.recursive,
-                        "Include nested folders",
-                        Some("Reads every folder under the secret path."),
-                    ))
-                    (views::checkbox(
-                        "sync_on_deploy",
-                        project.infisical.sync_on_deploy,
-                        "Import at the start of every deploy",
-                        Some(
-                            "A failed sync is logged and the run continues on the \
-                             last imported values.",
-                        ),
-                    ))
+                    None => {}
                 }
-                div class="form-actions" {
-                    button type="submit" class="button primary" { "Save source" }
-                }
-            }
-        }
 
-        section class="card" {
-            h2 { "Recent runs" }
-            @if runs.is_empty() {
-                p class="muted" { "No runs yet." }
-            } @else {
-                ul class="run-list" {
-                    @for run in &runs {
-                        li {
-                            (views::status_badge(Some(run)))
-                            a href={ "/runs/" (run.id) } title=(run.started_at) {
-                                (views::jakarta_time(&run.started_at))
+                @if project.infisical.is_configured() {
+                    div class="actions" {
+                        form method="post" action={ "/projects/" (project.id) "/secrets/import" } {
+                            button type="submit" class="button" { "Import from Infisical" }
+                        }
+                    }
+                    @if let Some(problem) = cfg.infisical_problem(&project) {
+                        p class="warn-inline" { (problem) }
+                    }
+                }
+
+                (views::fold(
+                    "Infisical source",
+                    if project.infisical.is_configured() { "configured" } else { "not set up" },
+                    error.is_some(),
+                    html! {
+                        form method="post" action={ "/projects/" (project.id) "/infisical" } class="form" {
+                            span class="hint" {
+                                "Import the project's deploy secrets from Infisical. Every \
+                                 branch shares this source; manual values always win over \
+                                 imported ones."
                             }
-                            span class="mono small" { (views::run_branch(run, &project)) }
-                            span class="muted" { (views::duration(run)) }
-                            @if let Some(author) = run.author.as_deref() {
-                                span class="muted small" { (author) }
+                            label {
+                                span { "Connection" }
+                                (views::dropdown(
+                                    "connection_id",
+                                    &project.infisical.connection_id,
+                                    &connection_options,
+                                ))
+                                span class="hint" {
+                                    "\"none\" clears the source. Connections are managed \
+                                     under Settings → Infisical."
+                                }
                             }
-                            @if let Some(trigger) = run.triggered_by.as_deref() {
-                                span class="muted small" { (trigger) }
+                            label {
+                                span { "Infisical project id" span class="optional" { "required when a connection is set" } }
+                                input type="text" name="project_id" class="mono"
+                                      value=(project.infisical.project_id);
                             }
-                            span class="summary" { (run.message) }
+                            label {
+                                span { "Environment" span class="optional" { "required when a connection is set" } }
+                                input type="text" name="environment" value=(project.infisical.environment)
+                                      placeholder="prod";
+                                span class="hint" { "The environment slug inside the Infisical project." }
+                            }
+                            label {
+                                span { "Secret path" }
+                                input type="text" name="secret_path" value=(project.infisical.secret_path)
+                                      placeholder="/" required;
+                                span class="hint" { "Folder the secrets are read from; \"/\" is the project root." }
+                            }
+                            (views::checkbox(
+                                "recursive",
+                                project.infisical.recursive,
+                                "Include nested folders",
+                                Some("Reads every folder under the secret path."),
+                            ))
+                            (views::checkbox(
+                                "sync_on_deploy",
+                                project.infisical.sync_on_deploy,
+                                "Import at the start of every deploy",
+                                Some(
+                                    "A failed sync is logged and the run continues on the \
+                                     last imported values.",
+                                ),
+                            ))
+                            div class="form-actions" {
+                                button type="submit" class="button primary" { "Save source" }
+                            }
+                        }
+                    },
+                ))
+            }
+        }))
+
+        (views::panel(tab, "backups", html! {
+            section class="card" {
+                h2 { "Database & backups" }
+                (views::field("Database", &database_label))
+                (views::field("Pre-deploy backups", &backups_label))
+                @if backup_started {
+                    // The dump runs in the background, so the list below cannot
+                    // have changed yet — say so instead of looking like a no-op.
+                    p class="warn-inline" {
+                        "Manual backup started — it appears in the list below when the dump "
+                        "finishes (failures are narrated in manual.log under the project's "
+                        "backups directory)."
+                    }
+                }
+                div class="actions" {
+                    @if database.is_some() {
+                        form method="post" action={ "/projects/" (project.id) "/backup" } {
+                            button type="submit" class="button small" {
+                                "Back up now"
+                                @if !project.branches.is_empty() { " (" (project.branch) ")" }
+                            }
+                        }
+                    }
+                    @for (branch, has_db) in &branch_databases {
+                        @if *has_db {
+                            form method="post"
+                                 action={ "/projects/" (project.id) "/backup" (branch_qs(&project, branch)) } {
+                                button type="submit" class="button small" { "Back up now (" (branch) ")" }
+                            }
+                        }
+                    }
+                }
+                @if backups.is_empty() {
+                    p class="muted" {
+                        "No backups yet — the next deploy with backups on takes one"
+                        @if database.is_none() {
+                            " (none will be taken until a database is detected or configured)"
+                        }
+                        "."
+                    }
+                } @else {
+                    div class="table-scroll" {
+                        table {
+                            thead { tr {
+                                th { "Saved" } th { "Engine" } th { "Taken" } th { "File" } th { "Size" }
+                            } }
+                            tbody {
+                                @for backup in &backups {
+                                    tr {
+                                        td class="mono small" title=(backup.created_at) {
+                                            (views::jakarta_time(&backup.created_at))
+                                        }
+                                        td class="small" { (backup.kind) }
+                                        td class="small" {
+                                            (backup.label)
+                                            @if !backup.before_run.is_empty() {
+                                                " — "
+                                                // The run whose undo restores this
+                                                // dump; one hop to see what it was.
+                                                a href={ "/runs/" (backup.before_run) } { "view run" }
+                                            }
+                                        }
+                                        td class="mono small" { (backup.file) }
+                                        td class="mono small" { (human_size(backup.size)) }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
+        }))
+
+        (views::panel(tab, "configuration", html! {
+            section class="card" {
+                div class="card-head" {
+                    h2 { "Configuration" }
+                    a class="button small" href={ "/projects/" (project.id) "/edit" } { "Edit" }
+                }
+                (views::code_field("ID", &project.id))
+                (views::code_field("Path", &project.path))
+                @if !project.working_dir.trim().is_empty() {
+                    (views::code_field("Working directory", &project.working_dir))
+                }
+                @if !project.repository.is_empty() {
+                    (views::code_field("Repository", &project.repository))
+                    (views::field("GitHub key", credentials))
+                }
+                (views::code_field("Branch", &project.branch))
+                (views::field("Deployment", project.preset_label()))
+                @if project.uses_compose() {
+                    (views::code_field("Compose file", &project.compose_file))
+                    @if !project.compose_profiles.is_empty() {
+                        (views::code_field("Profiles", &project.compose_profiles.join(", ")))
+                    }
+                    @if !project.env_file.trim().is_empty() {
+                        (views::code_field("Env file", &project.env_file))
+                    }
+                    @if !project.compose_project.trim().is_empty() {
+                        (views::code_field("Compose project", &project.compose_project))
+                    }
+                }
+                div class="field" {
+                    span class="field-label" { "Runs" }
+                    span class="field-value" {
+                        pre class="log cmd-preview" { (config::deploy_command_preview(&project)) }
+                    }
+                }
+            }
+            section class="card" {
+                h2 { "Delete project" }
+                p class="hint" {
+                    "Removes the webhook route and its configuration. The checkout stays on disk."
+                }
+                div class="actions" {
+                    a class="button danger" href={ "/projects/" (project.id) "/delete" } { "Delete project" }
+                }
+            }
+        }))
     };
-    Ok(views::page(&project.name, body))
+    Ok(views::page(views::Nav::Project(&project.id), &project.name, body))
 }
 
 /// `?branch=<name>` for a non-primary branch, empty for the primary, so the
@@ -680,7 +762,12 @@ fn curl_example(project: &ProjectConfig, url: &str) -> String {
 /// Fragment: the plaintext secret, swapped in on demand.
 pub async fn reveal_secret(Path(id): Path<String>) -> Result<Markup, WebError> {
     let (_, project) = load_project(&id)?;
-    Ok(html! { span id="secret" class="mono selectable" { (project.secret) } })
+    Ok(html! {
+        span id="secret" class="copy-row" {
+            span class="mono selectable" { (project.secret) }
+            (views::copy_button(&project.secret))
+        }
+    })
 }
 
 // ----- create & edit -----------------------------------------------------
@@ -715,6 +802,7 @@ pub async fn new_form() -> Result<Markup, WebError> {
         bt: Default::default(),
     };
     Ok(views::page(
+        views::Nav::Projects,
         "Add project",
         project_form("Add project", "/projects", &blank, None, None),
     ))
@@ -724,6 +812,7 @@ pub async fn edit_form(Path(id): Path<String>) -> Result<Markup, WebError> {
     let (_, project) = load_project(&id)?;
     let form = ProjectForm::from_project(&project);
     Ok(views::page(
+        views::Nav::Project(&project.id),
         "Edit project",
         project_form(
             &format!("Edit {}", project.name),
@@ -743,6 +832,7 @@ pub async fn create(Form(form): Form<ProjectForm>) -> Result<Response, WebError>
             return Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Projects,
                     "Add project",
                     project_form(
                         "Add project",
@@ -768,10 +858,11 @@ pub async fn create(Form(form): Form<ProjectForm>) -> Result<Response, WebError>
     });
 
     match taken {
-        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}#webhook")).into_response()),
         Err(error) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             views::page(
+                views::Nav::Projects,
                 "Add project",
                 project_form(
                     "Add project",
@@ -798,6 +889,7 @@ pub async fn update(
             return Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Project(&id),
                     "Edit project",
                     project_form(
                         &format!("Edit {}", existing.name),
@@ -817,7 +909,7 @@ pub async fn update(
         cfg.upsert(project);
         Ok(())
     })?;
-    Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+    Ok(Redirect::to(&format!("/projects/{id}#configuration")).into_response())
 }
 
 /// Refuse a project whose checkout path another project already uses.
@@ -894,11 +986,43 @@ fn project_form(
         Some(id) => format!("{id}-<branch>"),
         None => "<slug>-<branch>".to_string(),
     };
+    // The optional sections start collapsed, each saying what it is set to. A
+    // rejected save opens them all: the field at fault may be inside one.
+    let has_error = error.is_some();
+    let branches_note = match branch_rows.len() {
+        0 => "none".to_string(),
+        n => format!("{n} configured"),
+    };
+    let database_note = match (db_mode, form.db_backups.is_some()) {
+        ("off", _) => "off",
+        (_, true) => "before every deploy",
+        (_, false) => "no backups",
+    };
+    let verify_note = if form.verify_mode == "token" {
+        "shared token"
+    } else {
+        "GitHub signature"
+    };
+    let triggers_note = match (form.trigger_push.is_some(), form.trigger_merge.is_some()) {
+        (true, true) => "push and merge",
+        (true, false) => "push only",
+        (false, true) => "merge only",
+        (false, false) => "every delivery",
+    };
+    let status_note = if form.status_reports.is_some() {
+        "reported"
+    } else {
+        "not reported"
+    };
+    let cancel_href = match existing_id {
+        Some(id) => format!("/projects/{id}"),
+        None => "/projects".to_string(),
+    };
     html! {
         section class="page-head" { h1 { (title) } }
         @if let Some(error) = error { (views::alert("error", error)) }
 
-        form method="post" action=(action) class="card form" {
+        form method="post" action=(action) class="form project-form" {
             fieldset {
                 legend { "Source" }
 
@@ -907,7 +1031,7 @@ fn project_form(
                     input type="text" name="name" value=(form.name) required
                           placeholder="My Site"
                           hx-get="/f/slug" hx-target="#slug" hx-swap="innerHTML"
-                          hx-trigger="keyup changed delay:300ms";
+                          hx-trigger="input changed delay:300ms";
                 }
                 @match existing_id {
                     Some(id) => {
@@ -934,7 +1058,8 @@ fn project_form(
                 @if has_github_keys {
                     label {
                         span { "GitHub key" span class="optional" { "for a private repo" } }
-                        (views::dropdown("github_key_id", &form.github_key_id, &key_options))                        span class="hint" {
+                        (views::dropdown("github_key_id", &form.github_key_id, &key_options))
+                        span class="hint" {
                             "Used for clone, pull and commit statuses."
                         }
                     }
@@ -978,237 +1103,237 @@ fn project_form(
                     }
                 }
                 div id="deploy-fields" { (deploy_fields_markup(form)) }
-                label {
-                    span { "Working directory" span class="optional" { "optional" } }
-                    input type="text" name="working_dir" class="mono" value=(form.working_dir)
-                          placeholder="e.g. apps/api or deploy (blank = project root)";
-                    span class="hint" {
-                        "Directory where the deploy command runs — relative to the project path \
-                         or an absolute path. Leave blank to run in the project root."
+                @let extras = [&form.working_dir, &form.env_file, &form.compose_project]
+                    .iter()
+                    .any(|value| !value.trim().is_empty());
+                (views::fold("Working directory, env file, project name", if extras { "customised" } else { "defaults" }, has_error || extras, html! {
+                    label {
+                        span { "Working directory" span class="optional" { "optional" } }
+                        input type="text" name="working_dir" class="mono" value=(form.working_dir)
+                              placeholder="e.g. apps/api or deploy (blank = project root)";
+                        span class="hint" {
+                            "Directory where the deploy command runs — relative to the project path \
+                             or an absolute path. Leave blank to run in the project root."
+                        }
                     }
-                }
-                label {
-                    span { "Env file" span class="optional" { "optional, compose presets" } }
-                    input type="text" name="env_file" class="mono" value=(form.env_file)
-                          placeholder=".env";
-                    span class="hint" {
-                        "Passed as " code class="mono" { "--env-file" }
-                        ", relative to the checkout. Empty: Compose reads the default .env."
+                    label {
+                        span { "Env file" span class="optional" { "optional, compose presets" } }
+                        input type="text" name="env_file" class="mono" value=(form.env_file)
+                              placeholder=".env";
+                        span class="hint" {
+                            "Passed as " code class="mono" { "--env-file" }
+                            ", relative to the checkout. Empty: Compose reads the default .env."
+                        }
                     }
+                    label {
+                        span { "Compose project name" span class="optional" { "optional" } }
+                        input type="text" name="compose_project" class="mono" value=(form.compose_project)
+                              placeholder="Compose default";
+                        span class="hint" {
+                            "Passed as " code class="mono" { "-p" }
+                            ". Empty: Compose's default (the checkout directory name)."
+                        }
+                    }
+                }))
+            }
+
+            (views::fold("Extra branches", &branches_note, has_error || !branch_rows.is_empty(), html! {
+            span class="hint" {
+                "Deploy more branches from this same checkout, webhook URL and secret — "
+                "for example a sandbox branch with its own compose file and env file. A "
+                "delivery for one of these checks the branch out, pulls it, and deploys "
+                "with that branch's settings. Token-mode senders pick the branch with "
+                code class="mono" { "?branch=<name>" } "."
+            }
+            div id="branch-rows" data-next=(branch_rows.len()) {
+                @for (index, row) in branch_rows.iter().enumerate() {
+                    (branch_row(&index.to_string(), row, &compose_project_default))
                 }
-                label {
-                    span { "Compose project name" span class="optional" { "optional" } }
-                    input type="text" name="compose_project" class="mono" value=(form.compose_project)
-                          placeholder="Compose default";
-                    span class="hint" {
-                        "Passed as " code class="mono" { "-p" }
-                        ". Empty: Compose's default (the checkout directory name)."
+            }
+            button type="button" class="button small" data-add-branch { "Add branch" }
+            // Cloned by ui.js; the placeholder index is swapped for a
+            // fresh number, so field names stay unique per row.
+            template id="branch-template" {
+                (branch_row("__i__", &BranchRow::default(), &compose_project_default))
+            }
+            }))
+
+            (views::fold("Database backups", database_note, has_error, html! {
+            span class="hint" {
+                "\"auto\" detects the Postgres/MySQL/MariaDB service in the compose file, "
+                "and powers the pre-deploy backups a rollback restores from."
+            }
+            label {
+                span { "Mode" }
+                (views::dropdown(
+                    "db_mode",
+                    db_mode,
+                    &[
+                        ("auto", "Auto-detect from the compose file"),
+                        ("manual", "Manual — override what's detected"),
+                        ("off", "Off — no backups, code-only rollbacks"),
+                    ],
+                ))
+            }
+            label {
+                span { "Engine" span class="optional" { "manual mode only" } }
+                (views::dropdown(
+                    "db_kind",
+                    &form.db_kind,
+                    &[
+                        ("", "Detect from the compose file"),
+                        ("postgres", "Postgres"),
+                        ("mysql", "MySQL"),
+                        ("mariadb", "MariaDB"),
+                    ],
+                ))
+                span class="hint" {
+                    "Ignored in auto mode (detection decides at backup time) and when off. \
+                     In manual mode, the detect option reads the engine from the file."
+                }
+            }
+            label {
+                span { "Database service" span class="optional" { "manual mode only" } }
+                input type="text" name="db_service" value=(form.db_service)
+                      placeholder="db";
+                span class="hint" {
+                    "The compose service running the database, e.g. "
+                    code class="mono" { "db" } ". In manual mode, leaving it blank reads \
+                     the service from the database compose file."
+                }
+            }
+            label {
+                span { "Database compose file" span class="optional" { "optional" } }
+                span class="input-row" {
+                    input type="text" id="db_compose_file" name="db_compose_file"
+                          class="mono" value=(form.db_compose_file)
+                          placeholder="docker-compose.yml";
+                    // The picker browses inside the checkout, so without
+                    // a path there is nothing to list — the button waits
+                    // and the hint names what to fill in first.
+                    button type="button" class="button small"
+                           disabled[form.path.trim().is_empty()]
+                           hx-get="/f/browse-files"
+                           hx-vals=(browse_files_vals(form.path.trim()))
+                           hx-target="#db-file-browser" hx-swap="innerHTML" { "Browse…" }
+                }
+                span class="hint" {
+                    "The compose file auto-detect reads, relative to the checkout. "
+                    "Leave empty to use the preset's compose file; a custom-command "
+                    "project must name the file that defines the database service."
+                    @if form.path.trim().is_empty() {
+                        " Fill in the path on this server above to enable Browse."
                     }
                 }
             }
-
-            fieldset {
-                legend { "Extra branches" }
+            div id="db-file-browser" {}
+            (views::checkbox(
+                "db_backups",
+                form.db_backups.is_some(),
+                "Back up the database before every deploy",
+                Some(
+                    "This is what makes a rollback able to restore data as well as \
+                     code. A failed dump fails the deploy before any code changes.",
+                ),
+            ))
+            label {
+                span { "Backups to keep" }
+                input type="number" name="db_keep" value=(db_keep) min="1" step="1";
                 span class="hint" {
-                    "Deploy more branches from this same checkout, webhook URL and secret — "
-                    "for example a sandbox branch with its own compose file and env file. A "
-                    "delivery for one of these checks the branch out, pulls it, and deploys "
-                    "with that branch's settings. Token-mode senders pick the branch with "
-                    code class="mono" { "?branch=<name>" } "."
-                }
-                div id="branch-rows" data-next=(branch_rows.len()) {
-                    @for (index, row) in branch_rows.iter().enumerate() {
-                        (branch_row(&index.to_string(), row, &compose_project_default))
-                    }
-                }
-                button type="button" class="button small" data-add-branch { "Add branch" }
-                // Cloned by ui.js; the placeholder index is swapped for a
-                // fresh number, so field names stay unique per row.
-                template id="branch-template" {
-                    (branch_row("__i__", &BranchRow::default(), &compose_project_default))
+                    "Dumps kept per project; the oldest are pruned after each new one."
                 }
             }
+            }))
 
-            fieldset {
-                legend { "Database" }
-                span class="hint" {
-                    "\"auto\" detects the Postgres/MySQL/MariaDB service in the compose file, "
-                    "and powers the pre-deploy backups a rollback restores from."
-                }
-                label {
-                    span { "Mode" }
-                    (views::dropdown(
-                        "db_mode",
-                        db_mode,
-                        &[
-                            ("auto", "Auto-detect from the compose file"),
-                            ("manual", "Manual — override what's detected"),
-                            ("off", "Off — no backups, code-only rollbacks"),
-                        ],
-                    ))
-                }
-                label {
-                    span { "Engine" span class="optional" { "manual mode only" } }
-                    (views::dropdown(
-                        "db_kind",
-                        &form.db_kind,
-                        &[
-                            ("", "Detect from the compose file"),
-                            ("postgres", "Postgres"),
-                            ("mysql", "MySQL"),
-                            ("mariadb", "MariaDB"),
-                        ],
-                    ))
-                    span class="hint" {
-                        "Ignored in auto mode (detection decides at backup time) and when off. \
-                         In manual mode, the detect option reads the engine from the file."
-                    }
-                }
-                label {
-                    span { "Database service" span class="optional" { "manual mode only" } }
-                    input type="text" name="db_service" value=(form.db_service)
-                          placeholder="db";
-                    span class="hint" {
-                        "The compose service running the database, e.g. "
-                        code class="mono" { "db" } ". In manual mode, leaving it blank reads \
-                         the service from the database compose file."
-                    }
-                }
-                label {
-                    span { "Database compose file" span class="optional" { "optional" } }
-                    span class="input-row" {
-                        input type="text" id="db_compose_file" name="db_compose_file"
-                              class="mono" value=(form.db_compose_file)
-                              placeholder="docker-compose.yml";
-                        // The picker browses inside the checkout, so without
-                        // a path there is nothing to list — the button waits
-                        // and the hint names what to fill in first.
-                        button type="button" class="button small"
-                               disabled[form.path.trim().is_empty()]
-                               hx-get="/f/browse-files"
-                               hx-vals=(browse_files_vals(form.path.trim()))
-                               hx-target="#db-file-browser" hx-swap="innerHTML" { "Browse…" }
-                    }
-                    span class="hint" {
-                        "The compose file auto-detect reads, relative to the checkout. "
-                        "Leave empty to use the preset's compose file; a custom-command "
-                        "project must name the file that defines the database service."
-                        @if form.path.trim().is_empty() {
-                            " Fill in the path on this server above to enable Browse."
+            (views::fold("Webhook security", verify_note, has_error, html! {
+            div class="radio-group" {
+                label class="radio" {
+                    input type="radio" name="verify_mode" value="github"
+                          checked[form.verify_mode != "token"];
+                    span class="radio-text" {
+                        strong { "GitHub signature" }
+                        span class="hint" {
+                            "Verifies X-Hub-Signature-256. Use this for GitHub webhooks."
                         }
                     }
                 }
-                div id="db-file-browser" {}
-                (views::checkbox(
-                    "db_backups",
-                    form.db_backups.is_some(),
-                    "Back up the database before every deploy",
-                    Some(
-                        "This is what makes a rollback able to restore data as well as \
-                         code. A failed dump fails the deploy before any code changes.",
-                    ),
-                ))
-                label {
-                    span { "Backups to keep" }
-                    input type="number" name="db_keep" value=(db_keep) min="1" step="1";
-                    span class="hint" {
-                        "Dumps kept per project; the oldest are pruned after each new one."
-                    }
-                }
-            }
-
-            fieldset {
-                legend { "Webhook security" }
-                div class="radio-group" {
-                    label class="radio" {
-                        input type="radio" name="verify_mode" value="github"
-                              checked[form.verify_mode != "token"];
-                        span class="radio-text" {
-                            strong { "GitHub signature" }
-                            span class="hint" {
-                                "Verifies X-Hub-Signature-256. Use this for GitHub webhooks."
-                            }
-                        }
-                    }
-                    label class="radio" {
-                        input type="radio" name="verify_mode" value="token"
-                              checked[form.verify_mode == "token"];
-                        span class="radio-text" {
-                            strong { "Shared token" }
-                            span class="hint" {
-                                "Sender must pass the secret in an X-Webhookr-Key header."
-                            }
+                label class="radio" {
+                    input type="radio" name="verify_mode" value="token"
+                          checked[form.verify_mode == "token"];
+                    span class="radio-text" {
+                        strong { "Shared token" }
+                        span class="hint" {
+                            "Sender must pass the secret in an X-Webhookr-Key header."
                         }
                     }
                 }
             }
+            }))
 
-            fieldset {
-                legend { "Deployment triggers" }
+            (views::fold("Deployment triggers", triggers_note, has_error, html! {
+            span class="hint" {
+                "Which GitHub deliveries start a deploy. Leave both unticked to deploy on "
+                "every delivery (the default)."
+            }
+            (views::checkbox(
+                "trigger_push",
+                form.trigger_push.is_some(),
+                "Push",
+                Some(
+                    "A push to the configured branch — including the merge commit \
+                     pushed after a PR merge.",
+                ),
+            ))
+            (views::checkbox(
+                "trigger_merge",
+                form.trigger_merge.is_some(),
+                "Merge",
+                Some(
+                    "A pull request closed and merged. Needs the pull_request event \
+                     enabled in your GitHub webhook settings; a ping never triggers \
+                     a deploy.",
+                ),
+            ))
+
+            label {
+                span { "Merge from branches" span class="optional" { "optional" } }
+                input type="text" name="merge_sources" value=(form.merge_sources)
+                      placeholder="develop, staging";
                 span class="hint" {
-                    "Which GitHub deliveries start a deploy. Leave both unticked to deploy on "
-                    "every delivery (the default)."
-                }
-                (views::checkbox(
-                    "trigger_push",
-                    form.trigger_push.is_some(),
-                    "Push",
-                    Some(
-                        "A push to the configured branch — including the merge commit \
-                         pushed after a PR merge.",
-                    ),
-                ))
-                (views::checkbox(
-                    "trigger_merge",
-                    form.trigger_merge.is_some(),
-                    "Merge",
-                    Some(
-                        "A pull request closed and merged. Needs the pull_request event \
-                         enabled in your GitHub webhook settings; a ping never triggers \
-                         a deploy.",
-                    ),
-                ))
-
-                label {
-                    span { "Merge from branches" span class="optional" { "optional" } }
-                    input type="text" name="merge_sources" value=(form.merge_sources)
-                          placeholder="develop, staging";
-                    span class="hint" {
-                        "Only merges whose pull request came from these branches trigger a "
-                        "deploy. Comma-separated; empty means any merge."
-                    }
+                    "Only merges whose pull request came from these branches trigger a "
+                    "deploy. Comma-separated; empty means any merge."
                 }
             }
+            }))
 
-            fieldset {
-                legend { "GitHub commit status" }
+            (views::fold("GitHub commit status", status_note, has_error, html! {
 
-                (views::checkbox(
-                    "status_reports",
-                    form.status_reports.is_some(),
-                    "Report deploy results on the commit",
-                    Some(
-                        "GitHub shows the pending dot, green check or red X beside the \
-                         deployed commit on the repository page. Statuses are posted \
-                         with the linked GitHub key (set in Settings).",
-                    ),
-                ))
+            (views::checkbox(
+                "status_reports",
+                form.status_reports.is_some(),
+                "Report deploy results on the commit",
+                Some(
+                    "GitHub shows the pending dot, green check or red X beside the \
+                     deployed commit on the repository page. Statuses are posted \
+                     with the linked GitHub key (set in Settings).",
+                ),
+            ))
 
-                label {
-                    span { "Context" span class="optional" { "optional" } }
-                    input type="text" name="status_context" value=(form.status_context)
-                          placeholder=(context_placeholder);
-                    span class="hint" {
-                        "The label GitHub shows beside the status. Defaults to one per "
-                        "project, so two projects deploying from one repository do not "
-                        "overwrite each other."
-                    }
+            label {
+                span { "Context" span class="optional" { "optional" } }
+                input type="text" name="status_context" value=(form.status_context)
+                      placeholder=(context_placeholder);
+                span class="hint" {
+                    "The label GitHub shows beside the status. Defaults to one per "
+                    "project, so two projects deploying from one repository do not "
+                    "overwrite each other."
                 }
             }
+            }))
 
-            div class="form-actions" {
+            div class="form-actions sticky" {
                 button type="submit" class="button primary" { "Save project" }
-                a class="button" href="/projects" { "Cancel" }
+                a class="button" href=(cancel_href) { "Cancel" }
             }
         }
     }
@@ -1369,6 +1494,11 @@ pub struct PresetQuery {
     pub command: Option<String>,
 }
 
+/// The fields for the chosen preset, plus the command it will run.
+///
+/// The compose inputs refresh only the command preview, not this whole
+/// fragment, so the field being typed in is never swapped out from under the
+/// cursor.
 fn deploy_fields_markup(form: &ProjectForm) -> Markup {
     let compose = form.deploy_preset.starts_with("compose_");
     html! {
@@ -1378,8 +1508,8 @@ fn deploy_fields_markup(form: &ProjectForm) -> Markup {
                 input type="text" name="compose_file" value=(form.compose_file)
                       placeholder="docker-compose.yml"
                       hx-get="/f/deploy-fields" hx-include="closest form"
-                      hx-target="#deploy-fields" hx-swap="innerHTML"
-                      hx-trigger="keyup changed delay:400ms";
+                      hx-select="#cmd-preview-wrap" hx-target="#cmd-preview-wrap"
+                      hx-swap="outerHTML" hx-trigger="input changed delay:400ms";
                 span class="hint" {
                     "Path relative to the checkout — for example "
                     code class="mono" { "docker-compose.yml" } " or "
@@ -1392,8 +1522,8 @@ fn deploy_fields_markup(form: &ProjectForm) -> Markup {
                 input type="text" name="compose_profiles" value=(form.compose_profiles)
                       placeholder="web, worker"
                       hx-get="/f/deploy-fields" hx-include="closest form"
-                      hx-target="#deploy-fields" hx-swap="innerHTML"
-                      hx-trigger="keyup changed delay:400ms";
+                      hx-select="#cmd-preview-wrap" hx-target="#cmd-preview-wrap"
+                      hx-swap="outerHTML" hx-trigger="input changed delay:400ms";
                 span class="hint" { "Comma-separated." }
             }
         } @else {
@@ -1480,7 +1610,7 @@ pub async fn delete_confirm(Path(id): Path<String>) -> Result<Markup, WebError> 
             }
         }
     };
-    Ok(views::page("Delete project", body))
+    Ok(views::page(views::Nav::Project(&project.id), "Delete project", body))
 }
 
 pub async fn delete(Path(id): Path<String>) -> Result<Redirect, WebError> {
@@ -1508,7 +1638,7 @@ pub async fn rotate_secret(Path(id): Path<String>) -> Result<Redirect, WebError>
         project.secret = util::generate_secret();
         Ok(())
     })?;
-    Ok(Redirect::to(&format!("/projects/{id}")))
+    Ok(Redirect::to(&format!("/projects/{id}#webhook")))
 }
 
 // ----- deploy secrets ----------------------------------------------------
@@ -1553,7 +1683,7 @@ pub async fn set_secret(
     match crate::secrets::update(|store| {
         store.set(&id, &key, &value, crate::secrets::SecretSource::Manual)
     }) {
-        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}#secrets")).into_response()),
         Err(error) => detail_error(&id, &format!("{error:#}")).await,
     }
 }
@@ -1566,7 +1696,7 @@ pub async fn delete_secret(Path((id, key)): Path<(String, String)>) -> Result<Re
         store.unset(&id, &key);
         Ok(())
     })?;
-    Ok(Redirect::to(&format!("/projects/{id}")).into_response())
+    Ok(Redirect::to(&format!("/projects/{id}#secrets")).into_response())
 }
 
 /// Import the project's secrets from its Infisical source now.
@@ -1577,7 +1707,7 @@ pub async fn delete_secret(Path((id, key)): Path<(String, String)>) -> Result<Re
 pub async fn import_secrets(Path(id): Path<String>) -> Result<Response, WebError> {
     let (_, _) = load_project(&id)?;
     match crate::infisical::import_project(&id).await {
-        Ok(_info) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Ok(_info) => Ok(Redirect::to(&format!("/projects/{id}#secrets")).into_response()),
         Err(error) => detail_error(&id, &format!("{error:#}")).await,
     }
 }
@@ -1650,7 +1780,7 @@ pub async fn save_infisical_source(
     });
 
     match outcome {
-        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}")).into_response()),
+        Ok(()) => Ok(Redirect::to(&format!("/projects/{id}#secrets")).into_response()),
         Err(error) => detail_error(&id, &format!("{error:#}")).await,
     }
 }
@@ -1763,14 +1893,15 @@ fn started_or_refused(
 
 // ----- rollback ------------------------------------------------------------
 
-/// The confirm page's query: which run to roll back to.
-#[derive(Deserialize)]
 /// The project page's query flags. `backed-up` is set by the "Back up now"
 /// redirect so the page can say a dump is on its way before it lands.
+#[derive(Deserialize)]
 pub struct DetailQuery {
+    #[serde(rename = "backed-up")]
     pub backed_up: Option<String>,
 }
 
+/// The confirm page's query: which run to roll back to.
 #[derive(Deserialize)]
 pub struct RollbackQuery {
     pub to: Option<String>,
@@ -1790,7 +1921,7 @@ pub struct RollbackForm {
 /// A GET on purpose: the page itself changes nothing, and the destructive half
 /// is the POST from it — so a prefetched or shared link can only ever show the
 /// operator what is about to happen. That is also why the run page's rollback
-/// button needs no `hx-confirm` of its own.
+/// button needs no `data-confirm` of its own.
 pub async fn rollback_form(
     Path(id): Path<String>,
     Query(query): Query<RollbackQuery>,
@@ -1818,7 +1949,7 @@ pub async fn rollback_form(
     if target.is_err() || run.status != "success" || run.commit.is_none() {
         let body = html! {
             section class="card" {
-                h1 { "Rollback " (project.name) }
+                h1 { "Roll back " (project.name) }
                 p {
                     "Rollback replays the commit a run deployed, so the target has to be "
                     "a successful run of this project with a recorded commit, on a branch "
@@ -1830,7 +1961,7 @@ pub async fn rollback_form(
                 }
             }
         };
-        return Ok(views::page("Rollback", body));
+        return Ok(views::page(views::Nav::Project(&project.id), "Roll back", body));
     }
 
     // The data half, decided live rather than from a stored flag, so the page
@@ -1855,7 +1986,7 @@ pub async fn rollback_form(
 
     let body = html! {
         section class="card" {
-            h1 { "Rollback " (project.name) }
+            h1 { "Roll back " (project.name) }
             p {
                 "The checkout returns to the commit this run deployed and the "
                 "deployment runs again from it. Later runs stay in the history."
@@ -1923,13 +2054,13 @@ pub async fn rollback_form(
                     }
                 }
                 div class="actions" {
-                    button type="submit" class="button danger" { "Rollback now" }
+                    button type="submit" class="button danger" { "Roll back now" }
                     a class="button" href={ "/runs/" (run.id) } { "Cancel" }
                 }
             }
         }
     };
-    Ok(views::page("Rollback", body))
+    Ok(views::page(views::Nav::Project(&project.id), "Roll back", body))
 }
 
 /// Replay a recorded run: code to its commit, database to the dump taken
@@ -2130,6 +2261,14 @@ mod tests {
 
     /// The card lists keys, sources and the import button — and never a
     /// value, a masked prefix of one, or the connection's client secret.
+    /// The "Back up now" redirect sends `?backed-up=1`; the field must read
+    /// that spelling or the notice never shows.
+    #[test]
+    fn the_backup_redirect_flag_is_recognised() {
+        let query: super::DetailQuery = serde_urlencoded::from_str("backed-up=1").unwrap();
+        assert!(query.backed_up.is_some());
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn the_secrets_card_lists_keys_but_never_values() {

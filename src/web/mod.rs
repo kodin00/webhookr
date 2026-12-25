@@ -34,7 +34,7 @@ pub use error::WebError;
 /// `script-src 'self'` forbids inline script, which is why nothing in this UI
 /// uses htmx's `hx-on:*` attributes — they evaluate inline JavaScript. Every
 /// interaction here is expressible with `hx-get`/`hx-post`/`hx-target`/
-/// `hx-swap`/`hx-confirm`/`hx-trigger` plus out-of-band swaps.
+/// `hx-swap`/`hx-trigger` plus out-of-band swaps, or by a listener in `ui.js`.
 ///
 /// `connect-src 'self'` is load-bearing: htmx issues its swaps over XHR, and
 /// `default-src 'none'` would otherwise block every one of them. That failure

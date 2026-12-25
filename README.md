@@ -399,7 +399,8 @@ webhookr rollback <id> --to <run-or-sha>  # a specific run id or commit sha
 webhookr rollback <id> --no-db --yes      # code only, no prompt
 ```
 
-In the TUI, press `r` while viewing a run to roll back to it.
+In the TUI, press `b` to replay the selected project's latest run, if it
+succeeded. It shows the commit and what happens to the database, then asks.
 
 ### Database backups
 
@@ -492,42 +493,54 @@ webhookr serve --web --web-port 9001    # then browse http://127.0.0.1:9001
 
 | Page | What it does |
 | --- | --- |
-| `/` | Project cards with live status badges, and one-click deploy buttons. |
-| `/projects/new`, `/projects/{id}/edit` | The whole project form on one page, with a server-side directory picker for the checkout path and working directory. |
-| `/projects/{id}` | Config, webhook URL, reveal-on-click secret, recent runs. |
-| `/runs`, `/runs/{id}` | Run history and a log view that streams while a deploy is running, then stops polling by itself. |
-| `/settings` | Listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, Disk & cache cleanup, and the running build with an update button. |
+| `/` | Every project with its live status, a strip of recent runs (colour is the outcome, height the duration), and one-click deploy buttons. |
+| `/projects/new`, `/projects/{id}/edit` | The whole project form on one page, optional sections collapsed with their current setting shown, with a server-side directory picker for the checkout path and working directory. |
+| `/projects/{id}` | Deploy buttons and run history, with tabs for runs, branches, webhook URL and reveal-on-click secret, deploy secrets, backups, and configuration. |
+| `/runs`, `/runs/{id}` | Run history, filterable by project and status, and a log view that streams while a deploy is running, then stops polling by itself. |
+| `/settings` | Tabs for listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, Disk & cache cleanup, and the running build with an update button. |
 | `/webhook/{id}` | The webhook receiver, on this same port. Not behind CSRF checks — it authenticates with the project secret instead. |
 
 Requests that change anything are rejected unless the browser reports them as
 same-origin, so a page on another site cannot drive the panel using your
 browser session.
 
+Destructive actions ask for confirmation first. The theme follows your system;
+the button at the bottom of the sidebar pins it to light or dark.
+
 There is no build step and no CDN: the UI is server-rendered HTML, and htmx plus
 the stylesheet are compiled into the binary.
 
 ## TUI key bindings
 
-Run `webhookr` with no arguments to open the terminal UI. The top banner shows
-the `listen` address, `web ui` address/port (`[on]`/`[off]`), and `domain`.
+Run `webhookr` with no arguments to open the terminal UI. It opens on your
+projects: the list with each one's last run on the left, the selected
+project's details and recent runs on the right. Every key acts on the selected
+project, and `Enter` lists them all if you would rather pick than remember.
 
 | Key | Action |
 | --- | --- |
-| `j` / `↓` | Select next project |
-| `k` / `↑` | Select previous project |
-| `a` | Add a project (auto-detects remote, branch, and compose file; includes Workdir step) |
-| `e` | Edit the selected project |
-| `d` | Delete the selected project |
-| `r` | Run the selected project; on a run, roll back to it |
-| `u` | Clone/pull and deploy the selected project |
-| `p` | List configured projects |
-| `s` | Show or rotate the selected project's deploy key / webhook secret |
-| `l` | View the selected project's log |
-| `g` | Set or clear the public domain |
-| `w` | Toggle the web admin UI, change Web UI or webhook port/address, or set domain |
+| `j` / `↓`, `k` / `↑` | Select a project |
+| `Enter` / `?` | Open the action list |
+| `u` | Clone/pull and deploy, then follow the log |
+| `r` | Redeploy without pulling, then follow the log |
+| `l` | View the latest run's log, live while it runs |
+| `s` | Show the webhook URL and secret; `r` there rotates the secret |
+| `b` | Roll back to the latest run, if it succeeded |
+| `e` | Edit the project |
+| `d` | Remove the project |
+| `a` | Add a project (auto-detects remote, branch, and compose file) |
+| `w` | Server settings: web UI, ports, public domain |
+| `g` | Server settings, starting on the public domain |
+| `c` | Clear cache (Docker build cache, unused Docker resources, old run logs) |
 | `v` | Update webhookr to the published build |
-| `c` | Clear VPS cache (Docker build cache, unused Docker resources, old run logs) |
 | `q` | Quit |
+
+Deploys, rollbacks, removals and secret rotation ask first. Quitting leaves a
+running deploy going.
+
+Editing opens on a review of the project: pick a row, press `Enter` to change
+just that, and `s` to save. In a log, `space` / `PgUp` page, `g` / `G` jump to
+the top or the end, and staying at the end follows new output.
 
 ## Clearing VPS cache
 

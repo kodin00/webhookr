@@ -10,6 +10,7 @@ use maud::{html, Markup, DOCTYPE};
 
 use crate::config::ProjectConfig;
 use crate::state::RunRecord;
+use crate::util::ago;
 
 /// The branch a run deployed: its recorded branch, or the project's primary
 /// branch for a run recorded before branch targets existed.
@@ -20,39 +21,71 @@ pub fn run_branch<'a>(run: &'a RunRecord, project: &'a ProjectConfig) -> &'a str
     }
 }
 
+/// Which sidebar entry a page belongs under.
+#[derive(Clone, Copy)]
+pub enum Nav<'a> {
+    None,
+    Dashboard,
+    Projects,
+    /// One project's own pages: its entry in the sidebar list is marked.
+    Project(&'a str),
+    Runs,
+    Settings,
+}
+
 /// Wrap page content in the site shell.
-pub fn page(title: &str, body: Markup) -> Markup {
+pub fn page(nav: Nav<'_>, title: &str, body: Markup) -> Markup {
     let version = env!("CARGO_PKG_VERSION");
+    let current = match nav {
+        Nav::Project(id) => id,
+        _ => "",
+    };
+    let link = |href: &str, label: &str, active: bool| {
+        html! { a href=(href) aria-current=[active.then_some("page")] { (label) } }
+    };
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { "webhookr — " (title) }
+                title { (title) " - webhookr" }
                 // htmx otherwise injects a <style> block for its request
                 // indicators, which `style-src 'self'` blocks. Turning it off
                 // keeps the CSP strict instead of relaxing it to
                 // 'unsafe-inline'; the indicator styling lives in app.css.
                 meta name="htmx-config" content=r#"{"includeIndicatorStyles":false}"#;
                 link rel="stylesheet" href={ "/static/app.css?v=" (version) };
+                // Not deferred: it applies the saved theme and marks the page
+                // as scripted before first paint, so neither the theme nor
+                // the tabs flash the wrong state.
+                script src={ "/static/boot.js?v=" (version) } {}
                 script src={ "/static/htmx.min.js?v=" (version) } defer {}
-                // Behaviour shared by every page's form components (currently
-                // just closing dropdown menus). Page-specific scripts like
-                // log.js stay on the pages that need them.
+                // Behaviour shared by every page: tabs, dropdowns, confirm
+                // dialogs, copy buttons. Page-specific scripts like log.js
+                // stay on the pages that need them.
                 script src={ "/static/ui.js?v=" (version) } defer {}
             }
             body {
-                header class="topbar" {
+                a class="skip-link" href="#main" { "Skip to content" }
+                header class="sidebar" {
                     a class="brand" href="/" { "webhookr" }
-                    nav {
-                        a href="/" { "Dashboard" }
-                        a href="/projects" { "Projects" }
-                        a href="/runs" { "Runs" }
-                        a href="/settings" { "Settings" }
+                    nav class="nav-main" aria-label="Main" {
+                        (link("/", "Dashboard", matches!(nav, Nav::Dashboard)))
+                        (link("/projects", "Projects", matches!(nav, Nav::Projects)))
+                        (link("/runs", "Runs", matches!(nav, Nav::Runs)))
+                        (link("/settings", "Settings", matches!(nav, Nav::Settings)))
+                    }
+                    (project_nav(current))
+                    div class="sidebar-foot" {
+                        button type="button" class="button small ghost" data-theme-toggle { "Theme: auto" }
+                        p { "webhookr " (version) }
+                        p {
+                            "This page has no login. Keep it behind a reverse proxy with authentication."
+                        }
                     }
                 }
-                main {
+                main id="main" {
                     // Every page, so a full disk is visible before a deploy
                     // fails on it rather than only after.
                     @if let Some((full, message)) = crate::disk::status() {
@@ -64,11 +97,44 @@ pub fn page(title: &str, body: Markup) -> Markup {
                     }
                     (body)
                 }
-                footer class="footer" {
-                    span { "webhookr " (version) }
-                    span class="warn-inline" {
-                        "No login — protect this page behind a reverse proxy with authentication."
+                // One shared dialog; ui.js fills it for any form or button
+                // carrying `data-confirm`. Without script the form submits
+                // directly, exactly as a plain form would.
+                dialog id="confirm" class="dialog" aria-labelledby="confirm-text" {
+                    p id="confirm-text" {}
+                    div class="actions" {
+                        button type="button" class="button" data-confirm-no { "Go back" }
+                        button type="button" class="button danger-solid" data-confirm-yes { "Continue" }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The sidebar's project list: every project one click away from any page,
+/// with the status of its newest run. It re-polls itself, carrying `current`
+/// so the marked entry survives the swap.
+///
+/// A config that cannot be read hides the list: this is page chrome, also
+/// drawn around the error page that explains the broken config.
+pub fn project_nav(current: &str) -> Markup {
+    let projects = crate::config::load_config()
+        .map(|cfg| cfg.projects)
+        .unwrap_or_default();
+    let latest = crate::state::latest_by_project();
+    let query: String = form_urlencoded::byte_serialize(current.as_bytes()).collect();
+    html! {
+        nav id="project-nav" class="nav-projects" aria-label="Your projects"
+            hx-get={ "/f/nav?current=" (query) } hx-trigger="every 10s" hx-swap="outerHTML" {
+            @for project in &projects {
+                @let (class, label) = status_of(latest.get(&project.id));
+                // The id lets htmx hand keyboard focus back after a swap.
+                a id={ "nav-" (project.id) } href={ "/projects/" (project.id) }
+                  title={ (project.name) ": " (label) }
+                  aria-current=[(project.id == current).then_some("page")] {
+                    span class={ "dot dot-" (class) } aria-hidden="true" {}
+                    span class="nav-name" { (project.name) }
                 }
             }
         }
@@ -77,16 +143,17 @@ pub fn page(title: &str, body: Markup) -> Markup {
 
 /// A one-off notice at the top of a page.
 pub fn alert(kind: &str, message: &str) -> Markup {
-    html! { p class={ "alert alert-" (kind) } { (message) } }
+    html! { p class={ "alert alert-" (kind) } role="status" { (message) } }
 }
 
-/// Status pill for a run, with elapsed time while it is still going.
-pub fn status_badge(record: Option<&RunRecord>) -> Markup {
+/// Style suffix and wording for a run's status, with elapsed time while it is
+/// still going.
+fn status_of(record: Option<&RunRecord>) -> (&'static str, String) {
     let Some(record) = record else {
-        return html! { span class="badge badge-none" { "never run" } };
+        return ("none", "never run".to_string());
     };
 
-    let (class, text) = match record.status.as_str() {
+    match record.status.as_str() {
         "success" => ("ok", "success".to_string()),
         "failed" => ("fail", "failed".to_string()),
         "interrupted" => ("warn", "interrupted".to_string()),
@@ -103,8 +170,101 @@ pub fn status_badge(record: Option<&RunRecord>) -> Markup {
             }
         }
         other => ("none", other.to_string()),
-    };
+    }
+}
+
+/// Status pill for a run.
+pub fn status_badge(record: Option<&RunRecord>) -> Markup {
+    let (class, text) = status_of(record);
     html! { span class={ "badge badge-" (class) } { (text) } }
+}
+
+/// How many runs a history strip shows.
+pub const HISTORY_RUNS: usize = 24;
+
+/// A project's recent runs as a strip of ticks, oldest on the left: colour is
+/// the outcome, height is how long the run took relative to the slowest one
+/// shown. A deploy that starts failing, or creeping up in duration, is visible
+/// without opening anything.
+///
+/// `runs` is newest-first, as [`crate::state::load_runs`] returns it. Heights
+/// are classes rather than inline styles because the CSP forbids the latter.
+pub fn history(runs: &[&RunRecord], linked: bool) -> Markup {
+    let shown = &runs[..runs.len().min(HISTORY_RUNS)];
+    if shown.is_empty() {
+        return html! {};
+    }
+    let slowest = shown.iter().map(|r| r.duration_ms).max().unwrap_or(0);
+    let failed = shown.iter().filter(|r| r.status == "failed").count();
+    let label = format!("Last {} runs, {failed} failed", shown.len());
+    html! {
+        div class="history" role=(if linked { "group" } else { "img" }) aria-label=(label) {
+            @for run in shown.iter().rev() {
+                @let (class, text) = status_of(Some(run));
+                @let tick = format!("tick tick-{class} tick-h{}", tick_level(run, slowest));
+                @let title = format!("{text}, {}, {}", ago(&run.started_at), duration(run));
+                @if linked {
+                    // Skipped by Tab: the run list below links the same runs.
+                    a class=(tick) title=(title) aria-label=(title) tabindex="-1"
+                      href={ "/runs/" (run.id) } {}
+                } @else {
+                    span class=(tick) title=(title) {}
+                }
+            }
+        }
+    }
+}
+
+/// Tick height from 1 to 5. A run still going has no duration yet, so it
+/// stands at full height rather than reading as an instant one.
+fn tick_level(run: &RunRecord, slowest: u64) -> u64 {
+    if run.status == "running" || slowest == 0 {
+        return 5;
+    }
+    (run.duration_ms * 5).div_ceil(slowest).clamp(1, 5)
+}
+
+/// In-page tabs over the `panel`s that follow. Plain anchors, so without
+/// script the page is one long document with a table of contents.
+pub fn tabs(active: &str, items: &[(&str, &str)]) -> Markup {
+    html! {
+        nav class="tabs" data-tabs aria-label="Sections" {
+            @for (id, label) in items {
+                a href={ "#" (id) } aria-current=[(*id == active).then_some("true")] { (label) }
+            }
+        }
+    }
+}
+
+/// One tab's content; see [`tabs`].
+pub fn panel(active: &str, id: &str, body: Markup) -> Markup {
+    html! {
+        div id=(id) class="panel" data-panel data-active[id == active] { (body) }
+    }
+}
+
+/// A collapsed form section. `note` says what it is currently set to, so the
+/// section only needs opening to change something.
+pub fn fold(title: &str, note: &str, open: bool, body: Markup) -> Markup {
+    html! {
+        details class="fold" open[open] {
+            summary {
+                span class="fold-title" { (title) }
+                span class="fold-note" { (note) }
+            }
+            div class="fold-body" { (body) }
+        }
+    }
+}
+
+/// A button that copies `text`; ui.js does the copying.
+pub fn copy_button(text: &str) -> Markup {
+    html! { button type="button" class="button small" data-copy=(text) { "Copy" } }
+}
+
+/// A timestamp as people scan for it, with the exact time on hover.
+pub fn when(iso: &str) -> Markup {
+    html! { time datetime=(iso) title=(jakarta_time(iso)) { (ago(iso)) } }
 }
 
 /// Whole-minutes elapsed since an RFC3339 timestamp.
@@ -241,7 +401,49 @@ fn option_id(name: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{jakarta_time, option_id};
+    use super::{history, jakarta_time, option_id, tick_level, HISTORY_RUNS};
+    use crate::state::RunRecord;
+
+    fn run(id: &str, status: &str, duration_ms: u64) -> RunRecord {
+        RunRecord {
+            id: id.into(),
+            project_id: "site".into(),
+            started_at: "2026-09-01T00:00:42Z".into(),
+            finished_at: None,
+            status: status.into(),
+            duration_ms,
+            message: String::new(),
+            commit: None,
+            author: None,
+            triggered_by: None,
+            telegram: None,
+            rollback_to: None,
+            branch: None,
+        }
+    }
+
+    #[test]
+    fn tick_height_follows_duration_and_never_vanishes() {
+        assert_eq!(tick_level(&run("a", "success", 1000), 1000), 5);
+        assert_eq!(tick_level(&run("a", "success", 500), 1000), 3);
+        assert_eq!(tick_level(&run("a", "success", 0), 1000), 1);
+        assert_eq!(tick_level(&run("a", "running", 0), 1000), 5);
+        assert_eq!(tick_level(&run("a", "success", 0), 0), 5);
+    }
+
+    #[test]
+    fn history_is_capped_and_reads_oldest_to_newest() {
+        let runs: Vec<RunRecord> = (0..HISTORY_RUNS + 6)
+            .map(|i| run(&format!("run-{i}"), "success", 10))
+            .collect();
+        let refs: Vec<&RunRecord> = runs.iter().collect();
+        let markup = history(&refs, true).0;
+        assert_eq!(markup.matches("/runs/run-").count(), HISTORY_RUNS);
+        let newest = markup.find("/runs/run-0\"").unwrap();
+        let older = markup.find("/runs/run-1\"").unwrap();
+        assert!(older < newest, "{markup}");
+        assert!(history(&[], true).0.is_empty());
+    }
 
     #[test]
     fn option_ids_survive_values_that_are_not_id_safe() {

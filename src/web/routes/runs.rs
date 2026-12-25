@@ -7,6 +7,7 @@ use axum::{
 use maud::{html, Markup};
 use serde::Deserialize;
 
+use crate::config::ProjectConfig;
 use crate::executor;
 use crate::state::{self, RunRecord, TelegramDelivery};
 use crate::util;
@@ -23,70 +24,93 @@ pub struct RunFilter {
     pub status: Option<String>,
 }
 
+/// Statuses the filter offers; what the executor and [`state`] write.
+const STATUSES: [&str; 5] = ["success", "failed", "running", "cancelled", "interrupted"];
+
 pub async fn index(Query(filter): Query<RunFilter>) -> Result<Markup, WebError> {
+    // The filter form submits "any" as an empty value, which is no filter.
+    let wanted = |value: &Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+    let (project, status) = (wanted(&filter.project), wanted(&filter.status));
+    let filtered = project.is_some() || status.is_some();
     let runs: Vec<RunRecord> = state::load_runs()
         .into_iter()
         .filter(|run| {
-            filter
-                .project
-                .as_ref()
-                .is_none_or(|want| &run.project_id == want)
-                && filter
-                    .status
-                    .as_ref()
-                    .is_none_or(|want| &run.status == want)
+            project.as_ref().is_none_or(|want| &run.project_id == want)
+                && status.as_ref().is_none_or(|want| &run.status == want)
         })
         .collect();
 
     let cfg = crate::config::load_config()?;
     let body = html! {
-        section class="page-head" { h1 { "Runs" } }
-        section class="card" {
-            @if runs.is_empty() {
-                p class="muted" { "No runs recorded yet." }
-            } @else {
+        section class="page-head" {
+            h1 { "Runs" }
+            form method="get" action="/runs" class="filters" data-autosubmit {
+                select name="project" aria-label="Project" {
+                    option value="" { "All projects" }
+                    @for p in &cfg.projects {
+                        option value=(p.id) selected[project.as_deref() == Some(p.id.as_str())] { (p.name) }
+                    }
+                }
+                select name="status" aria-label="Status" {
+                    option value="" { "Any status" }
+                    @for s in STATUSES {
+                        option value=(s) selected[status.as_deref() == Some(s)] { (s) }
+                    }
+                }
+                noscript { button type="submit" class="button" { "Filter" } }
+                @if filtered { a class="button ghost" href="/runs" { "Clear" } }
+            }
+        }
+        @if runs.is_empty() {
+            section class="card empty" {
+                @if filtered {
+                    p { "No runs match these filters." }
+                } @else {
+                    p { "No runs recorded yet. Deploy a project and its run shows up here." }
+                }
+            }
+        } @else {
+            section class="card flush" {
                 div class="table-scroll" {
                     table {
                         thead { tr {
-                            th { "Status" } th { "Project" } th { "Branch" } th { "Commit" } th { "Author" }
-                            th { "Trigger" } th { "Started" } th { "Duration" } th { "Summary" }
+                            th { "Status" } th { "Project" } th { "Result" } th { "Commit" }
+                            th { "Trigger" } th { "Started" } th { "Duration" }
                         } }
                         tbody {
                             @for run in &runs {
                                 tr {
-                                    td {
+                                    td class="nowrap" {
                                         (views::status_badge(Some(run)))
                                         (rollback_badge(run))
                                     }
-                                    td { a href={ "/projects/" (run.project_id) } { (run.project_id) } }
-                                    td class="mono small" {
-                                        // Runs from before branch targets show the
-                                        // project's primary branch.
-                                        @match cfg.get(&run.project_id) {
-                                            Some(project) => (views::run_branch(run, project)),
-                                            None => (run.branch.as_deref().unwrap_or("—")),
+                                    td {
+                                        a href={ "/projects/" (run.project_id) } { (run.project_id) }
+                                        div class="mono muted" {
+                                            // Runs from before branch targets show the
+                                            // project's primary branch.
+                                            @match cfg.get(&run.project_id) {
+                                                Some(project) => (views::run_branch(run, project)),
+                                                None => (run.branch.as_deref().unwrap_or("—")),
+                                            }
                                         }
                                     }
-                                    td class="mono small" title=[run.commit.as_deref()] {
-                                        (short_sha(run))
-                                    }
-                                    td class="small" {
-                                        (run.author.as_deref().unwrap_or("—"))
-                                    }
-                                    td class="small" {
-                                        // Who or what started this run; runs from
-                                        // before the field was recorded show a dash.
-                                        (run.triggered_by.as_deref().unwrap_or("—"))
-                                    }
-                                    td class="mono small" {
-                                        // WIB for reading; hover for the
-                                        // stored UTC value.
-                                        a href={ "/runs/" (run.id) } title=(run.started_at) {
-                                            (views::jakarta_time(&run.started_at))
+                                    td class="result" {
+                                        a href={ "/runs/" (run.id) } {
+                                            @if run.message.is_empty() { "View log" } @else { (run.message) }
                                         }
                                     }
-                                    td class="mono small" { (views::duration(run)) }
-                                    td class="summary" { (run.message) }
+                                    td title=[run.commit.as_deref()] {
+                                        span class="mono" { (short_sha(run)) }
+                                        @if let Some(author) = run.author.as_deref() {
+                                            div class="muted small" { (author) }
+                                        }
+                                    }
+                                    // Who or what started this run; runs from
+                                    // before the field was recorded show a dash.
+                                    td class="small" { (run.triggered_by.as_deref().unwrap_or("—")) }
+                                    td class="nowrap small" { (views::when(&run.started_at)) }
+                                    td class="nowrap small" { (views::duration(run)) }
                                 }
                             }
                         }
@@ -95,7 +119,7 @@ pub async fn index(Query(filter): Query<RunFilter>) -> Result<Markup, WebError> 
             }
         }
     };
-    Ok(views::page("Runs", body))
+    Ok(views::page(views::Nav::Runs, "Runs", body))
 }
 
 fn find_run(run_id: &str) -> Result<RunRecord, WebError> {
@@ -153,77 +177,24 @@ fn telegram_field(delivery: &TelegramDelivery) -> Markup {
 
 pub async fn detail(Path(run_id): Path<String>) -> Result<Markup, WebError> {
     let run = find_run(&run_id)?;
+    let project = run_project(&run);
     let body = html! {
-        section class="page-head" {
-            h1 { "Run " span class="mono small" { (run.id) } }
-            div class="head-actions" {
-                // The only way to stop a deploy mid-flight without killing the
-                // daemon. Shown only while a run is genuinely in progress, so a
-                // stale page can never cancel an already-finished one.
-                @if run.status == "running" {
-                    form method="post" action={ "/runs/" (run.id) "/cancel" }
-                         hx-confirm="Cancel this run? The running deploy process will be killed." {
-                        button type="submit" class="button danger" { "Cancel" }
-                    }
-                }
-                // Only a successful run with a recorded commit has something
-                // to replay. The link carries no hx-confirm because it lands
-                // on a confirm page that spells out the database side too.
-                @if run.status == "success" && run.commit.is_some() {
-                    a class="button danger"
-                       href={ "/projects/" (run.project_id) "/rollback?to=" (run.id) } {
-                        "Rollback to this run"
-                    }
-                }
-                a class="button" href={ "/runs/" (run.id) "/raw" } { "Raw log" }
-            }
-        }
-        section class="card" {
-            div class="field" {
-                span class="field-label" { "Status" }
-                span class="field-value" { (run.status) (rollback_badge(&run)) }
-            }
-            (views::field("Project", &run.project_id))
-            @match crate::config::load_config().ok().and_then(|cfg| cfg.get(&run.project_id).cloned()) {
-                Some(project) => (views::code_field("Branch", views::run_branch(&run, &project))),
-                None => @if let Some(branch) = run.branch.as_deref() { (views::code_field("Branch", branch)) },
-            }
-            @if let Some(trigger) = run.triggered_by.as_deref() {
-                (views::field("Triggered by", trigger))
-            }
-            // The target this rollback replayed, so the trail reads
-            // "rolled back to <run>" without hunting through the history.
-            @if let Some(target) = run.rollback_to.as_deref() {
-                (views::code_field("Rolled back to", target))
-            }
-            @if let Some(sha) = &run.commit {
-                (views::code_field("Commit", sha))
-            }
-            @if let Some(author) = &run.author {
-                (views::field("Author", author))
-            }
-            (views::code_field("Started (WIB)", &views::jakarta_time(&run.started_at)))
-            @if let Some(finished) = &run.finished_at {
-                (views::code_field("Finished (WIB)", &views::jakarta_time(finished)))
-            }
-            (views::field("Duration", &views::duration(&run)))
-            @if !run.message.is_empty() { (views::field("Summary", &run.message)) }
-            @if let Some(delivery) = &run.telegram {
-                (telegram_field(delivery))
-            }
-        }
+        (run_header(&run, project.as_ref(), false))
         section class="card" {
             div class="card-head" {
                 h2 { "Output" }
-                // Autoscroll only means something while output is still
-                // arriving, so finished runs get no toggle. It sits outside
-                // #log-pane on purpose: the pane replaces itself every poll
-                // and would take a focused or mid-click checkbox with it.
-                @if run.status == "running" {
-                    label class="log-toggle" for="autoscroll" {
-                        input id="autoscroll" type="checkbox" checked {}
-                        "Auto-scroll"
+                div class="actions" {
+                    // Autoscroll only means something while output is still
+                    // arriving, so finished runs get no toggle. It sits outside
+                    // #log-pane on purpose: the pane replaces itself every poll
+                    // and would take a focused or mid-click checkbox with it.
+                    @if run.status == "running" {
+                        label class="log-toggle" for="autoscroll" {
+                            input id="autoscroll" type="checkbox" checked {}
+                            "Auto-scroll"
+                        }
                     }
+                    a class="button small" href={ "/runs/" (run.id) "/raw" } { "Raw log" }
                 }
             }
             (log_block(&run))
@@ -233,7 +204,91 @@ pub async fn detail(Path(run_id): Path<String>) -> Result<Markup, WebError> {
         // head, and versioned like the other assets so upgrades bust caches.
         script src={ "/static/log.js?v=" (env!("CARGO_PKG_VERSION")) } defer {}
     };
-    Ok(views::page("Run", body))
+    let nav = match &project {
+        Some(project) => views::Nav::Project(&project.id),
+        None => views::Nav::Runs,
+    };
+    Ok(views::page(nav, "Run", body))
+}
+
+/// The project a run belongs to, unless it has since been deleted.
+fn run_project(run: &RunRecord) -> Option<ProjectConfig> {
+    crate::config::load_config().ok()?.get(&run.project_id).cloned()
+}
+
+/// Everything above the log: outcome, actions, and the facts of the run.
+///
+/// Its own element so the last log poll can replace it out of band (`oob`):
+/// otherwise the page would still say "running", and still offer Cancel, under
+/// the log of a deploy that has finished.
+fn run_header(run: &RunRecord, project: Option<&ProjectConfig>, oob: bool) -> Markup {
+    html! {
+        div id="run-header" hx-swap-oob=[oob.then_some("true")] {
+            section class="page-head" {
+                div {
+                    h1 {
+                        @match project {
+                            Some(project) => a href={ "/projects/" (project.id) } { (project.name) },
+                            None => (run.project_id),
+                        }
+                        (views::status_badge(Some(run)))
+                        (rollback_badge(run))
+                    }
+                    p class="meta" {
+                        span { "Started " (views::when(&run.started_at)) }
+                        @if run.status != "running" { span { "took " (views::duration(run)) } }
+                        @if let Some(trigger) = run.triggered_by.as_deref() { span { (trigger) } }
+                    }
+                }
+                div class="actions" {
+                    // The only way to stop a deploy mid-flight without killing the
+                    // daemon. Shown only while a run is genuinely in progress, so a
+                    // stale page can never cancel an already-finished one.
+                    @if run.status == "running" {
+                        form method="post" action={ "/runs/" (run.id) "/cancel" }
+                             data-confirm="Cancel this run? The running deploy process will be killed." {
+                            button type="submit" class="button danger" { "Cancel run" }
+                        }
+                    }
+                    // Only a successful run with a recorded commit has something
+                    // to replay. The link carries no data-confirm because it lands
+                    // on a confirm page that spells out the database side too.
+                    @if run.status == "success" && run.commit.is_some() {
+                        a class="button"
+                           href={ "/projects/" (run.project_id) "/rollback?to=" (run.id) } {
+                            "Roll back to this run"
+                        }
+                    }
+                }
+            }
+            section class="card facts" {
+                @if !run.message.is_empty() { (views::field("Result", &run.message)) }
+                @match project {
+                    Some(project) => (views::code_field("Branch", views::run_branch(run, project))),
+                    None => @if let Some(branch) = run.branch.as_deref() { (views::code_field("Branch", branch)) },
+                }
+                // The target this rollback replayed, so the trail reads
+                // "rolled back to <run>" without hunting through the history.
+                @if let Some(target) = run.rollback_to.as_deref() {
+                    (views::code_field("Rolled back to", target))
+                }
+                @if let Some(sha) = &run.commit {
+                    (views::code_field("Commit", sha))
+                }
+                @if let Some(author) = &run.author {
+                    (views::field("Author", author))
+                }
+                (views::field("Started", &views::jakarta_time(&run.started_at)))
+                @if let Some(finished) = &run.finished_at {
+                    (views::field("Finished", &views::jakarta_time(finished)))
+                }
+                @if let Some(delivery) = &run.telegram {
+                    (telegram_field(delivery))
+                }
+                (views::code_field("Run id", &run.id))
+            }
+        }
+    }
 }
 
 /// The self-terminating log tail.
@@ -255,7 +310,7 @@ fn log_block(run: &RunRecord) -> Markup {
                 pre class="log" { (text) }
             }
             @if !finished {
-                p class="muted small" { "Streaming… this refreshes every 2 seconds." }
+                p class="muted small" { "Live. Refreshes every 2 seconds." }
             }
         }
     }
@@ -263,7 +318,14 @@ fn log_block(run: &RunRecord) -> Markup {
 
 pub async fn log_fragment(Path(run_id): Path<String>) -> Result<Markup, WebError> {
     let run = find_run(&run_id)?;
-    Ok(log_block(&run))
+    Ok(html! {
+        (log_block(&run))
+        // Only the poll that finds the run finished; replacing the header on
+        // every tick would pull the Cancel button from under the pointer.
+        @if run.status != "running" {
+            (run_header(&run, run_project(&run).as_ref(), true))
+        }
+    })
 }
 
 pub async fn raw(Path(run_id): Path<String>) -> Result<Response, WebError> {
@@ -296,4 +358,80 @@ pub async fn cancel(Path(run_id): Path<String>) -> Result<Response, WebError> {
         }
     }
     Ok(Redirect::to(&format!("/runs/{run_id}")).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::extract::Query;
+
+    use super::{index, log_fragment, Path, RunFilter};
+    use crate::state::{append_run, RunRecord};
+
+    fn run(id: &str, status: &str) -> RunRecord {
+        RunRecord {
+            id: id.into(),
+            project_id: "site".into(),
+            started_at: crate::util::now_iso(),
+            finished_at: None,
+            status: status.into(),
+            duration_ms: 1200,
+            message: format!("message of {id}"),
+            commit: None,
+            author: None,
+            triggered_by: None,
+            telegram: None,
+            rollback_to: None,
+            branch: Some("main".into()),
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn filters_treat_blank_as_any_and_the_last_poll_updates_the_header() {
+        let _config = crate::util::CONFIG_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::util::STATE_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct UnsetDirs;
+        impl Drop for UnsetDirs {
+            fn drop(&mut self) {
+                std::env::remove_var("WEBHOOKR_CONFIG_DIR");
+                std::env::remove_var("WEBHOOKR_CONFIG");
+                std::env::remove_var("WEBHOOKR_STATE_DIR");
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("webhookr-web-runs-{}", crate::util::new_run_id()));
+        std::env::set_var("WEBHOOKR_CONFIG_DIR", &root);
+        std::env::set_var("WEBHOOKR_CONFIG", root.join("config.json"));
+        std::env::set_var("WEBHOOKR_STATE_DIR", root.join("state"));
+        let _unset = UnsetDirs;
+
+        append_run(run("good", "success")).unwrap();
+        append_run(run("bad", "failed")).unwrap();
+        append_run(run("busy", "running")).unwrap();
+
+        // What the filter form submits with only a status chosen.
+        let page = index(Query(RunFilter {
+            project: Some(String::new()),
+            status: Some("failed".into()),
+        }))
+        .await
+        .unwrap()
+        .0;
+        assert!(page.contains("message of bad"), "{page}");
+        assert!(!page.contains("message of good"), "{page}");
+
+        // While running, the poll leaves the header (and its Cancel button)
+        // alone; the poll that finds the run finished replaces it.
+        let live = log_fragment(Path("busy".into())).await.unwrap().0;
+        assert!(live.contains("hx-trigger") && !live.contains("run-header"), "{live}");
+        let done = log_fragment(Path("good".into())).await.unwrap().0;
+        assert!(done.contains(r#"id="run-header" hx-swap-oob="true""#), "{done}");
+        assert!(!done.contains("hx-trigger"), "{done}");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

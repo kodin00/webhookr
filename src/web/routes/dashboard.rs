@@ -1,42 +1,33 @@
 //! Dashboard and health probe.
 
+use axum::extract::Query;
 use maud::{html, Markup};
-use std::collections::HashMap;
+use serde::Deserialize;
 
 use crate::config;
 use crate::state::{self, RunRecord};
 use crate::web::views;
 use crate::web::WebError;
 
-/// Newest run per project, for the status badges.
-fn latest_by_project() -> HashMap<String, RunRecord> {
-    let mut latest: HashMap<String, RunRecord> = HashMap::new();
-    // `load_runs` is newest-first, so the first entry seen per project wins.
-    for run in state::load_runs() {
-        latest.entry(run.project_id.clone()).or_insert(run);
-    }
-    latest
-}
-
 pub async fn index() -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
     let body = html! {
         section class="page-head" {
             h1 { "Dashboard" }
-            a class="button primary" href="/projects/new" { "Add project" }
+            a class="button" href="/projects/new" { "Add project" }
         }
 
         @if cfg.projects.is_empty() {
             section class="card empty" {
                 h2 { "No projects yet" }
-                p { "Add a project to give it a webhook URL and a deploy command." }
+                p {
+                    "A project is a checkout on this server, a deploy command, and the "
+                    "webhook URL that runs it."
+                }
                 p { a class="button primary" href="/projects/new" { "Add your first project" } }
             }
         } @else {
-            // Polls itself so in-flight deploys update without a manual refresh.
-            div id="project-grid" hx-get="/f/projects" hx-trigger="every 5s" hx-swap="outerHTML" {
-                (project_grid(&cfg))
-            }
+            (project_list(&cfg))
         }
 
         section class="card" {
@@ -62,56 +53,88 @@ pub async fn index() -> Result<Markup, WebError> {
             }
         }
     };
-    Ok(views::page("Dashboard", body))
+    Ok(views::page(views::Nav::Dashboard, "Dashboard", body))
 }
 
 /// The polled fragment. Returns the same element it replaces, so htmx keeps
 /// polling without any client-side state.
 pub async fn projects_fragment() -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
-    Ok(html! {
-        div id="project-grid" hx-get="/f/projects" hx-trigger="every 5s" hx-swap="outerHTML" {
-            (project_grid(&cfg))
-        }
-    })
+    Ok(project_list(&cfg))
 }
 
-fn project_grid(cfg: &config::AppConfig) -> Markup {
-    let latest = latest_by_project();
+#[derive(Deserialize)]
+pub struct NavQuery {
+    #[serde(default)]
+    pub current: String,
+}
+
+/// The sidebar's project list, which polls itself on every page.
+pub async fn nav_fragment(Query(query): Query<NavQuery>) -> Markup {
+    views::project_nav(&query.current)
+}
+
+/// One row per project: what state it is in, how it has been going, and the
+/// two ways to deploy it. Polls itself so in-flight deploys update without a
+/// manual refresh.
+fn project_list(cfg: &config::AppConfig) -> Markup {
+    let all = state::load_runs();
+    let runs_of = |id: &str| -> Vec<&RunRecord> {
+        all.iter()
+            .filter(|run| run.project_id == id)
+            .take(views::HISTORY_RUNS)
+            .collect()
+    };
     html! {
-        div class="grid" {
+        div id="project-grid" class="project-list"
+            hx-get="/f/projects" hx-trigger="every 5s" hx-swap="outerHTML" {
             @for project in &cfg.projects {
-                @let run = latest.get(&project.id);
-                article class="card project-card" {
-                    header class="project-card-head" {
-                        h3 { a href={ "/projects/" (project.id) } { (project.name) } }
-                        (views::status_badge(run))
-                    }
-                    p class="muted mono small" { (project.branch_names().join(", ")) " · " (project.preset_label()) }
-                    @if let Some(run) = run {
-                        p class="summary" { (run.message) }
-                        p class="muted small" {
-                            span class="mono" { (views::run_branch(run, project)) }
-                            " · "
-                            (views::jakarta_time(&run.started_at))
-                            @if let Some(author) = run.author.as_deref() {
-                                " · " (author)
-                            }
-                            @if let Some(trigger) = run.triggered_by.as_deref() {
-                                " · " (trigger)
-                            }
-                            " · " (views::duration(run))
-                            " · " a href={ "/runs/" (run.id) } { "log" }
+                @let runs = runs_of(&project.id);
+                @let latest = runs.first().copied();
+                article class="project-row" {
+                    div class="project-main" {
+                        h2 {
+                            a id={ "open-" (project.id) } href={ "/projects/" (project.id) } { (project.name) }
+                            (views::status_badge(latest))
                         }
-                    } @else {
-                        p class="muted small" { "Not deployed yet." }
-                    }
-                    footer class="actions" {
-                        form method="post" action={ "/projects/" (project.id) "/update-app" } {
-                            button type="submit" class="button primary" { "Pull & deploy" }
+                        @if let Some(run) = latest {
+                            p class="summary" {
+                                a id={ "log-" (project.id) } href={ "/runs/" (run.id) } {
+                                    @if run.message.is_empty() { "View log" } @else { (run.message) }
+                                }
+                            }
+                            p class="meta" {
+                                (views::when(&run.started_at))
+                                span class="mono" { (views::run_branch(run, project)) }
+                                @if let Some(trigger) = run.triggered_by.as_deref() {
+                                    span { (trigger) }
+                                }
+                                @if run.status != "running" { span { (views::duration(run)) } }
+                            }
+                        } @else {
+                            p class="meta" {
+                                span { "Not deployed yet" }
+                                span class="mono" { (project.branch_names().join(", ")) }
+                                span { (project.preset_label()) }
+                            }
                         }
-                        form method="post" action={ "/projects/" (project.id) "/deploy" } {
-                            button type="submit" class="button" { "Redeploy" }
+                    }
+                    (views::history(&runs, false))
+                    // The ids let htmx hand keyboard focus back after a poll
+                    // replaces the button it was on.
+                    div class="actions" {
+                        // A second deploy would be refused while one is in
+                        // flight, so offer the thing that does work.
+                        @if let Some(run) = latest.filter(|run| run.status == "running") {
+                            a id={ "live-" (project.id) } class="button" href={ "/runs/" (run.id) } { "View live run" }
+                        } @else {
+                            form method="post" action={ "/projects/" (project.id) "/update-app" } {
+                                button id={ "pull-" (project.id) } type="submit" class="button primary" { "Pull & deploy" }
+                            }
+                            form method="post" action={ "/projects/" (project.id) "/deploy" } {
+                                button id={ "redeploy-" (project.id) } type="submit" class="button"
+                                       title="Deploy again without pulling" { "Redeploy" }
+                            }
                         }
                     }
                 }

@@ -331,7 +331,7 @@ echo '&lt;client-secret&gt;' | webhookr infisical add --id cloud --client-id &lt
 <pre data-lang="sh"><code>webhookr rollback &lt;id&gt;                    # most recent successful run
 webhookr rollback &lt;id&gt; --to &lt;run-or-sha&gt;  # a specific run id or commit sha
 webhookr rollback &lt;id&gt; --no-db --yes      # code only, no prompt</code></pre>
-        <p>In the TUI, press <kbd>r</kbd> while viewing a run to roll back to it.</p>
+        <p>In the TUI, press <kbd>b</kbd> to replay the selected project's latest run, if it succeeded. It shows the commit and what happens to the database, then asks.</p>
 
         <h3>Database backups</h3>
         <p>Backups are the data half of a rollback, configured per project in the <code>database</code> section:</p>
@@ -395,46 +395,50 @@ sudo systemctl restart webhookr</code></pre>
               <tr><th scope="col">Page</th><th scope="col">What it does</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>/</code></td><td>Project cards with live status badges, and one-click deploy buttons.</td></tr>
-              <tr><td><code>/projects/new</code>, <code>/projects/{id}/edit</code></td><td>The whole project form on one page, with a server-side directory picker for the checkout path and working directory.</td></tr>
-              <tr><td><code>/projects/{id}</code></td><td>Config, webhook URL, reveal-on-click secret, recent runs.</td></tr>
-              <tr><td><code>/runs</code>, <code>/runs/{id}</code></td><td>Run history and a log view that streams while a deploy is running, then stops polling by itself.</td></tr>
-              <tr><td><code>/settings</code></td><td>Listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, and the running build with an update button.</td></tr>
+              <tr><td><code>/</code></td><td>Every project with its live status, a strip of recent runs (colour is the outcome, height the duration), and one-click deploy buttons.</td></tr>
+              <tr><td><code>/projects/new</code>, <code>/projects/{id}/edit</code></td><td>The whole project form on one page, optional sections collapsed with their current setting shown, with a server-side directory picker for the checkout path and working directory.</td></tr>
+              <tr><td><code>/projects/{id}</code></td><td>Deploy buttons and run history, with tabs for runs, branches, webhook URL and reveal-on-click secret, deploy secrets, backups, and configuration.</td></tr>
+              <tr><td><code>/runs</code>, <code>/runs/{id}</code></td><td>Run history, filterable by project and status, and a log view that streams while a deploy is running, then stops polling by itself.</td></tr>
+              <tr><td><code>/settings</code></td><td>Tabs for listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, disk &amp; cache cleanup, and the running build with an update button.</td></tr>
               <tr><td><code>/webhook/{id}</code></td><td>The webhook receiver, on this same port. Not behind CSRF checks. It authenticates with the project secret instead.</td></tr>
             </tbody>
           </table>
         </div>
         <p>Requests that change anything are rejected unless the browser reports them as same-origin, so a page on another site cannot drive the panel using your browser session.</p>
+        <p>Destructive actions ask for confirmation first. The theme follows your system; the button at the bottom of the sidebar pins it to light or dark.</p>
         <p>There is no build step and no CDN: the UI is server-rendered HTML, and htmx plus the stylesheet are compiled into the binary.</p>
       </section>
 
       <!-- ===== TUI ===== -->
       <section id="tui">
         <h2>TUI key bindings</h2>
-        <p>Run <code>webhookr</code> with no arguments to open the terminal UI. The top banner shows the <code>listen</code> address, <code>web ui</code> address/port (<code>[on]</code>/<code>[off]</code>), and <code>domain</code>.</p>
+        <p>Run <code>webhookr</code> with no arguments to open the terminal UI. It opens on your projects: the list with each one's last run on the left, the selected project's details and recent runs on the right. Every key acts on the selected project, and <kbd>Enter</kbd> lists them all if you would rather pick than remember.</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr><th scope="col">Key</th><th scope="col">Action</th></tr>
             </thead>
             <tbody>
-              <tr><td><kbd>j</kbd> / <kbd>↓</kbd></td><td>Select next project</td></tr>
-              <tr><td><kbd>k</kbd> / <kbd>↑</kbd></td><td>Select previous project</td></tr>
-              <tr><td><kbd>a</kbd></td><td>Add a project (auto-detects remote, branch, and compose file; includes Workdir step)</td></tr>
-              <tr><td><kbd>e</kbd></td><td>Edit the selected project</td></tr>
-              <tr><td><kbd>d</kbd></td><td>Delete the selected project</td></tr>
-              <tr><td><kbd>r</kbd></td><td>Run the selected project; on a run, roll back to it</td></tr>
-              <tr><td><kbd>u</kbd></td><td>Clone/pull and deploy the selected project</td></tr>
-              <tr><td><kbd>p</kbd></td><td>List configured projects</td></tr>
-              <tr><td><kbd>s</kbd></td><td>Show or rotate the selected project's deploy key / webhook secret</td></tr>
-              <tr><td><kbd>l</kbd></td><td>View the selected project's log</td></tr>
-              <tr><td><kbd>g</kbd></td><td>Set or clear the public domain</td></tr>
-              <tr><td><kbd>w</kbd></td><td>Toggle the web admin UI, change Web UI or webhook port/address, or set domain</td></tr>
+              <tr><td><kbd>j</kbd> / <kbd>↓</kbd>, <kbd>k</kbd> / <kbd>↑</kbd></td><td>Select a project</td></tr>
+              <tr><td><kbd>Enter</kbd> / <kbd>?</kbd></td><td>Open the action list</td></tr>
+              <tr><td><kbd>u</kbd></td><td>Clone/pull and deploy, then follow the log</td></tr>
+              <tr><td><kbd>r</kbd></td><td>Redeploy without pulling, then follow the log</td></tr>
+              <tr><td><kbd>l</kbd></td><td>View the latest run's log, live while it runs</td></tr>
+              <tr><td><kbd>s</kbd></td><td>Show the webhook URL and secret; <kbd>r</kbd> there rotates the secret</td></tr>
+              <tr><td><kbd>b</kbd></td><td>Roll back to the latest run, if it succeeded</td></tr>
+              <tr><td><kbd>e</kbd></td><td>Edit the project</td></tr>
+              <tr><td><kbd>d</kbd></td><td>Remove the project</td></tr>
+              <tr><td><kbd>a</kbd></td><td>Add a project (auto-detects remote, branch, and compose file)</td></tr>
+              <tr><td><kbd>w</kbd></td><td>Server settings: web UI, ports, public domain</td></tr>
+              <tr><td><kbd>g</kbd></td><td>Server settings, starting on the public domain</td></tr>
+              <tr><td><kbd>c</kbd></td><td>Clear cache (Docker build cache, unused Docker resources, old run logs)</td></tr>
               <tr><td><kbd>v</kbd></td><td>Update webhookr to the published build</td></tr>
               <tr><td><kbd>q</kbd></td><td>Quit</td></tr>
             </tbody>
           </table>
         </div>
+        <p>Deploys, rollbacks, removals and secret rotation ask first. Quitting leaves a running deploy going.</p>
+        <p>Editing opens on a review of the project: pick a row, press <kbd>Enter</kbd> to change just that, and <kbd>s</kbd> to save. In a log, <kbd>Space</kbd> / <kbd>PgUp</kbd> page, <kbd>g</kbd> / <kbd>G</kbd> jump to the top or the end, and staying at the end follows new output.</p>
       </section>
 
       <!-- ===== GitHub webhook ===== -->

@@ -1,7 +1,7 @@
 //! Static assets, compiled into the binary.
 //!
 //! `include_str!` rather than `rust-embed` or `tower-http`'s `ServeDir`: there
-//! are two files, and both alternatives would either add a proc macro or
+//! are a handful of files, and both alternatives would either add a proc macro or
 //! require the assets to exist on disk at runtime, which would defeat the
 //! single-binary install.
 
@@ -17,6 +17,7 @@ const HTMX: &str = include_str!("assets/htmx.min.js");
 const CSS: &str = include_str!("assets/app.css");
 const LOG_JS: &str = include_str!("assets/log.js");
 const UI_JS: &str = include_str!("assets/ui.js");
+const BOOT_JS: &str = include_str!("assets/boot.js");
 
 /// Serve one of the embedded assets.
 ///
@@ -27,6 +28,7 @@ pub async fn asset(Path(file): Path<String>) -> Response {
         "app.css" => (CSS, "text/css; charset=utf-8"),
         "log.js" => (LOG_JS, "application/javascript; charset=utf-8"),
         "ui.js" => (UI_JS, "application/javascript; charset=utf-8"),
+        "boot.js" => (BOOT_JS, "application/javascript; charset=utf-8"),
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
 

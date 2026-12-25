@@ -113,6 +113,7 @@ pub fn pages() -> Router<AppState> {
 /// htmx fragments: bare markup, no page chrome.
 pub fn fragments() -> Router<AppState> {
     Router::new()
+        .route("/f/nav", get(dashboard::nav_fragment))
         .route("/f/projects", get(dashboard::projects_fragment))
         .route("/f/cache-usage", get(settings::cache_usage_fragment))
         .route("/f/projects/{id}/secret", get(projects::reveal_secret))
@@ -136,6 +137,7 @@ pub async fn not_found() -> axum::response::Response {
     (
         axum::http::StatusCode::NOT_FOUND,
         views::page(
+            views::Nav::None,
             "Not found",
             html! {
                 section class="card" {

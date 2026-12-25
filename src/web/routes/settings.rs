@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use axum::{
-    extract::Path,
+    extract::{Path, Query},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     Form,
@@ -19,6 +19,8 @@ use crate::web::WebError;
 
 #[derive(Default)]
 struct SettingsExtras<'a> {
+    /// Tab to open on; see [`settings_body`] for the default.
+    tab: Option<&'static str>,
     notice: Option<&'a str>,
     error: Option<&'a str>,
     checked: Option<&'a Result<update::Build, String>>,
@@ -26,11 +28,24 @@ struct SettingsExtras<'a> {
     cache_result: Option<&'a Result<cache::ClearReport, String>>,
 }
 
-pub async fn index() -> Result<Markup, WebError> {
+/// `saved` is set by the redirect after a successful save.
+#[derive(Default, Deserialize)]
+pub struct SettingsQuery {
+    pub saved: Option<String>,
+}
+
+pub async fn index(Query(query): Query<SettingsQuery>) -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
+    let extras = SettingsExtras {
+        notice: query
+            .saved
+            .map(|_| "Settings saved. Restart webhookr if you changed a listen address."),
+        ..Default::default()
+    };
     Ok(views::page(
+        views::Nav::Settings,
         "Settings",
-        settings_body(&cfg, SettingsExtras::default()),
+        settings_body(&cfg, extras),
     ))
 }
 
@@ -106,6 +121,7 @@ pub async fn save(Form(form): Form<SettingsForm>) -> Result<Response, WebError> 
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Settings,
                     "Settings",
                     settings_body(
                         &cfg,
@@ -122,184 +138,210 @@ pub async fn save(Form(form): Form<SettingsForm>) -> Result<Response, WebError> 
 }
 
 fn settings_body(cfg: &config::AppConfig, extras: SettingsExtras<'_>) -> Markup {
+    let tab = extras.tab.unwrap_or(if extras.cache_result.is_some() {
+        "cache"
+    } else if extras.checked.is_some() {
+        "version"
+    } else if extras.tested.is_some() {
+        "telegram"
+    } else {
+        "listeners"
+    });
     html! {
         section class="page-head" { h1 { "Settings" } }
         @if let Some(notice) = extras.notice { (views::alert("ok", notice)) }
         @if let Some(error) = extras.error { (views::alert("error", error)) }
 
-        form method="post" action="/settings" class="card form" {
-            fieldset {
-                legend { "Listeners" }
-                label {
-                    span { "Webhook listen address" }
-                    input type="text" name="listen_addr" value=(cfg.listen_addr) required;
-                    span class="hint" { "Where GitHub delivers webhooks. Restart required after a change." }
-                }
-                label {
-                    span { "Public domain" span class="optional" { "optional" } }
-                    input type="text" name="domain"
-                          value=(cfg.domain.as_deref().unwrap_or(""))
-                          placeholder="hooks.example.com";
-                    span class="hint" {
-                        "Domain assigned to webhookr (e.g. hooks.example.com). Used to build \
-                         every project's webhook URL across the CLI, TUI, and web UI. Leave \
-                         blank to use the listen address."
+        (views::tabs(tab, &[
+            ("listeners", "Listeners"),
+            ("telegram", "Telegram"),
+            ("github", "GitHub"),
+            ("infisical", "Infisical"),
+            ("cache", "Disk & cache"),
+            ("version", "Version"),
+        ]))
+
+        // Listeners and Telegram are saved together, so one form spans both
+        // tabs and either tab's button saves both.
+        form method="post" action="/settings" class="form" {
+            (views::panel(tab, "listeners", html! {
+                section class="card" {
+                    h2 { "Listeners" }
+                    label {
+                        span { "Webhook listen address" }
+                        input type="text" name="listen_addr" value=(cfg.listen_addr) required;
+                        span class="hint" { "Where GitHub delivers webhooks. Restart required after a change." }
                     }
-                }
-                label {
-                    span { "Admin UI listen address" }
-                    input type="text" name="web_listen_addr" value=(cfg.web.listen_addr) required;
-                    span class="hint" {
-                        "Keep this on 127.0.0.1 when sitting behind a local reverse proxy like \
-                         Nginx, Caddy, or Traefik — loopback stays reachable from the proxy while \
-                         keeping the port off the public interface."
-                    }
-                }
-                label class="checkbox" {
-                    input type="checkbox" name="require_access_header" value="1"
-                          checked[cfg.web.require_access_header];
-                    span {
-                        strong { "Require a Cloudflare Access header" }
+                    label {
+                        span { "Public domain" span class="optional" { "optional" } }
+                        input type="text" name="domain"
+                              value=(cfg.domain.as_deref().unwrap_or(""))
+                              placeholder="hooks.example.com";
                         span class="hint" {
+                            "Domain assigned to webhookr (e.g. hooks.example.com). Used to build \
+                             every project's webhook URL across the CLI, TUI, and web UI. Leave \
+                             blank to use the listen address."
+                        }
+                    }
+                    label {
+                        span { "Admin UI listen address" }
+                        input type="text" name="web_listen_addr" value=(cfg.web.listen_addr) required;
+                        span class="hint" {
+                            "Keep this on 127.0.0.1 when sitting behind a local reverse proxy like \
+                             Nginx, Caddy, or Traefik — loopback stays reachable from the proxy while \
+                             keeping the port off the public interface."
+                        }
+                    }
+                    (views::checkbox(
+                        "require_access_header",
+                        cfg.web.require_access_header,
+                        "Require a Cloudflare Access header",
+                        Some(
                             "Rejects requests without Cf-Access-Jwt-Assertion. A presence check \
                              only — it does not validate the token — so it is a safety net, not \
-                             a replacement for an Access policy."
-                        }
-                    }
+                             a replacement for an Access policy.",
+                        ),
+                    ))
+                    (save_button())
                 }
-            }
-            fieldset {
-                legend { "Telegram notifications" }
-                label class="checkbox" {
-                    input type="checkbox" name="telegram_enabled" value="1"
-                          checked[cfg.telegram.enabled];
-                    span {
-                        strong { "Notify a Telegram chat about deploys" }
-                        span class="hint" {
+            }))
+            (views::panel(tab, "telegram", html! {
+                section class="card" {
+                    h2 { "Telegram notifications" }
+                    (views::checkbox(
+                        "telegram_enabled",
+                        cfg.telegram.enabled,
+                        "Notify a Telegram chat about deploys",
+                        Some(
                             "One bot and one chat for every project. Messages are posted \
                              when a run starts and when it ends; a failed run quotes the \
-                             tail of its log."
+                             tail of its log.",
+                        ),
+                    ))
+                    label {
+                        span { "Chat id" }
+                        input type="text" name="telegram_chat_id" value=(cfg.telegram.chat_id)
+                              placeholder="-1001234567890";
+                        span class="hint" {
+                            "Group chats have negative ids. Add the bot to the group, send any \
+                             message, then read the id from \
+                             api.telegram.org/bot<token>/getUpdates. @channelname also works."
                         }
                     }
-                }
-                label {
-                    span { "Chat id" }
-                    input type="text" name="telegram_chat_id" value=(cfg.telegram.chat_id)
-                          placeholder="-1001234567890";
-                    span class="hint" {
-                        "Group chats have negative ids. Add the bot to the group, send any \
-                         message, then read the id from \
-                         api.telegram.org/bot&lt;token&gt;/getUpdates. @channelname also works."
+                    label {
+                        span { "Bot token" }
+                        input type="password" name="telegram_bot_token" autocomplete="off"
+                              placeholder=(if cfg.telegram.bot_token.is_empty() {
+                                  "123456789:AAF…"
+                              } else {
+                                  "stored — leave blank to keep it"
+                              });
+                        span class="hint" { "Create a bot with @BotFather on Telegram." }
+                    }
+                    @if !cfg.telegram.bot_token.is_empty() {
+                        (views::checkbox("telegram_clear_bot_token", false, "Remove the stored bot token", None))
+                    }
+                    @if let Some(problem) = cfg.telegram.problem() {
+                        span class="warn-inline" { (problem) }
+                    }
+                    (save_button())
+                    div class="actions" {
+                        // `form=` points at a form outside this one: a nested
+                        // `<form>` is dropped by the HTML parser, which would
+                        // silently retarget this button at "save settings".
+                        button type="submit" class="button" form="telegram-test" {
+                            "Send test message"
+                        }
+                        span class="hint" {
+                            "Uses the saved settings, so save first — the test \
+                             cannot see anything typed but unsaved above it."
+                        }
+                    }
+                    @match extras.tested {
+                        Some(Ok(msg)) => { (views::alert("ok", msg)) }
+                        Some(Err(err)) => { (views::alert("error", err)) }
+                        None => {}
                     }
                 }
-                label {
-                    span { "Bot token" }
-                    input type="password" name="telegram_bot_token" autocomplete="off"
-                          placeholder=(if cfg.telegram.bot_token.is_empty() {
-                              "123456789:AAF…"
-                          } else {
-                              "stored — leave blank to keep it"
-                          });
-                    span class="hint" { "Create a bot with @BotFather on Telegram." }
-                }
-                @if !cfg.telegram.bot_token.is_empty() {
-                    label class="checkbox" {
-                        input type="checkbox" name="telegram_clear_bot_token" value="1";
-                        span { "Remove the stored bot token" }
-                    }
-                }
-                @if let Some(problem) = cfg.telegram.problem() {
-                    span class="warn-inline" { (problem) }
-                }
-                p {
-                    // `form=` points at a form outside this one: a nested
-                    // `<form>` is dropped by the HTML parser, which would
-                    // silently retarget this button at "save settings".
-                    button type="submit" class="button" form="telegram-test" {
-                        "Send test message"
-                    }
-                    span class="hint" {
-                        "Uses the saved settings, so save first — the test \
-                         cannot see anything typed but unsaved above it."
-                    }
-                }
-                @match extras.tested {
-                    Some(Ok(msg)) => { (views::alert("ok", msg)) }
-                    Some(Err(err)) => { (views::alert("error", err)) }
-                    None => {}
-                }
-            }
-            div class="form-actions" {
-                button type="submit" class="button primary" { "Save settings" }
-            }
+            }))
         }
         // The test button's target. Sibling of the settings form, like the
         // version-check form below, because nested forms are dropped by the
         // HTML parser — see the button inside the Telegram fieldset.
         form id="telegram-test" method="post" action="/settings/telegram-test" {}
 
-        section class="card" {
-            h2 { "GitHub accounts" }
-            p class="hint" {
-                "Access tokens stored once here and referenced by projects, so a \
-                 single PAT is not pasted into every project."
-            }
-            @for key in &cfg.github_keys {
-                div class="key-entry" {
-                    (views::field("Label", &key.label))
-                    (views::field("Host", &key.host))
-                    (views::field("Token", "stored"))
-                    p {
-                        button type="button" class="button"
-                               hx-post=(format!("/settings/github-keys/{}/test", key.id))
-                               hx-target=(format!("#test-{}", key.id)) { "Test" }
-                        span id=(format!("test-{}", key.id)) {}
-                        form method="post"
-                             action=(format!("/settings/github-keys/{}/delete", key.id)) {
-                            button type="submit" class="button"
-                                   hx-confirm="Delete this GitHub account?" { "Delete" }
+        (views::panel(tab, "github", html! {
+            section class="card" {
+                h2 { "GitHub accounts" }
+                p class="hint" {
+                    "Access tokens stored once here and referenced by projects, so a \
+                     single PAT is not pasted into every project."
+                }
+                @for key in &cfg.github_keys {
+                    div class="entry" {
+                        div class="entry-head" {
+                            h3 { (key.label) span class="muted small" { (key.host) } }
+                            div class="actions" {
+                                span id=(format!("test-{}", key.id)) {}
+                                button type="button" class="button small"
+                                       hx-post=(format!("/settings/github-keys/{}/test", key.id))
+                                       hx-target=(format!("#test-{}", key.id)) { "Test" }
+                                form method="post"
+                                     action=(format!("/settings/github-keys/{}/delete", key.id)) {
+                                    button type="submit" class="button small danger"
+                                           data-confirm="Delete this GitHub account? Projects using it lose access to private repositories." { "Delete" }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            @if cfg.github_keys.is_empty() {
-                p class="muted" { "No GitHub accounts stored yet." }
-            }
-            form method="post" action="/settings/github-keys/add" class="form" {
-                fieldset {
-                    legend { "Add an account" }
-                    label {
-                        span { "Label" span class="optional" { "optional" } }
-                        input type="text" name="label"
-                              placeholder="auto-filled from the token if left blank";
+                @if cfg.github_keys.is_empty() {
+                    p class="muted" { "No GitHub accounts stored yet." }
+                }
+                form method="post" action="/settings/github-keys/add" class="form" {
+                    fieldset {
+                        legend { "Add an account" }
+                        label {
+                            span { "Label" span class="optional" { "optional" } }
+                            input type="text" name="label"
+                                  placeholder="auto-filled from the token if left blank";
+                        }
+                        label {
+                            span { "Host" }
+                            input type="text" name="host" placeholder="github.com";
+                        }
+                        label {
+                            span { "Token" }
+                            input type="password" name="token" required autocomplete="off"
+                                  placeholder="ghp_… or github_pat_…";
+                        }
                     }
-                    label {
-                        span { "Host" }
-                        input type="text" name="host" placeholder="github.com";
-                    }
-                    label {
-                        span { "Token" }
-                        input type="password" name="token" required autocomplete="off"
-                              placeholder="ghp_… or github_pat_…";
+                    div class="form-actions" {
+                        button type="submit" class="button primary" { "Add account" }
                     }
                 }
-                div class="form-actions" {
-                    button type="submit" class="button primary" { "Add account" }
-                }
             }
-        }
+        }))
 
-        (infisical_card(cfg))
+        (views::panel(tab, "infisical", infisical_card(cfg)))
+        (views::panel(tab, "cache", cache_card(extras.cache_result)))
+        (views::panel(tab, "version", html! {
+            (version_card(extras.checked))
+            section class="card" {
+                h2 { "Paths" }
+                (views::code_field("Config", &config::config_path().display().to_string()))
+                (views::code_field("State", &config::state_dir().display().to_string()))
+                (views::code_field("Logs", &config::log_dir().display().to_string()))
+            }
+        }))
+    }
+}
 
-        (cache_card(extras.cache_result))
-
-        (version_card(extras.checked))
-
-        section class="card" {
-            h2 { "Paths" }
-            (views::code_field("Config", &config::config_path().display().to_string()))
-            (views::code_field("State", &config::state_dir().display().to_string()))
-            (views::code_field("Logs", &config::log_dir().display().to_string()))
+/// The settings form's submit, once per tab it spans.
+fn save_button() -> Markup {
+    html! {
+        div class="form-actions" {
+            button type="submit" class="button primary" { "Save settings" }
         }
     }
 }
@@ -319,33 +361,34 @@ fn infisical_card(cfg: &config::AppConfig) -> Markup {
                  not even masked."
             }
             @for conn in &cfg.infisical_connections {
-                div class="key-entry" {
-                    (views::field(
-                        "Label",
-                        if conn.label.trim().is_empty() { "—" } else { conn.label.as_str() },
-                    ))
-                    (views::field("Id", &conn.id))
+                div class="entry" {
+                    div class="entry-head" {
+                        h3 {
+                            (if conn.label.trim().is_empty() { conn.id.as_str() } else { conn.label.as_str() })
+                        }
+                        div class="actions" {
+                            span id=(format!("infisical-test-{}", conn.id)) {}
+                            button type="button" class="button small"
+                                   hx-post=(format!("/settings/infisical/{}/test", conn.id))
+                                   hx-target=(format!("#infisical-test-{}", conn.id)) {
+                                "Test"
+                            }
+                            form method="post"
+                                 action=(format!("/settings/infisical/{}/delete", conn.id)) {
+                                button type="submit" class="button small danger"
+                                       data-confirm="Delete this Infisical connection?" {
+                                    "Delete"
+                                }
+                            }
+                        }
+                    }
+                    (views::code_field("Id", &conn.id))
                     (views::code_field("Site", &conn.site_url))
                     (views::code_field("Client id", &conn.client_id))
                     @if !conn.organization_slug.trim().is_empty() {
                         (views::field("Organization", &conn.organization_slug))
                     }
                     (views::field("Used by", &used_by_projects(cfg, &conn.id)))
-                    p {
-                        button type="button" class="button"
-                               hx-post=(format!("/settings/infisical/{}/test", conn.id))
-                               hx-target=(format!("#infisical-test-{}", conn.id)) {
-                            "Test"
-                        }
-                        span id=(format!("infisical-test-{}", conn.id)) {}
-                        form method="post"
-                             action=(format!("/settings/infisical/{}/delete", conn.id)) {
-                            button type="submit" class="button"
-                                   hx-confirm="Delete this Infisical connection?" {
-                                "Delete"
-                            }
-                        }
-                    }
                 }
             }
             @if cfg.infisical_connections.is_empty() {
@@ -485,17 +528,19 @@ pub async fn infisical_add(Form(form): Form<InfisicalForm>) -> Result<Response, 
     });
 
     match outcome {
-        Ok(()) => Ok(Redirect::to("/settings").into_response()),
+        Ok(()) => Ok(Redirect::to("/settings#infisical").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
             let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Settings,
                     "Settings",
                     settings_body(
                         &cfg,
                         SettingsExtras {
+                            tab: Some("infisical"),
                             error: Some(&err),
                             ..Default::default()
                         },
@@ -528,17 +573,19 @@ pub async fn infisical_delete(Path(id): Path<String>) -> Result<Response, WebErr
     });
 
     match outcome {
-        Ok(()) => Ok(Redirect::to("/settings").into_response()),
+        Ok(()) => Ok(Redirect::to("/settings#infisical").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
             let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Settings,
                     "Settings",
                     settings_body(
                         &cfg,
                         SettingsExtras {
+                            tab: Some("infisical"),
                             error: Some(&err),
                             ..Default::default()
                         },
@@ -612,7 +659,7 @@ fn cache_card(cache_result: Option<&Result<cache::ClearReport, String>>) -> Mark
     };
 
     html! {
-        section id="cache" class="card" {
+        section class="card" {
             div class="card-head" {
                 h2 { "Disk & cache" }
                 button type="button" class="button small"
@@ -712,7 +759,7 @@ fn cache_card(cache_result: Option<&Result<cache::ClearReport, String>>) -> Mark
                 }
                 div class="form-actions" {
                     button type="submit" class="button primary"
-                           hx-confirm="Clear the selected caches? Running containers and Docker volumes will not be touched." {
+                           data-confirm="Clear the selected caches? Running containers and Docker volumes will not be touched." {
                         "Clear cache"
                     }
                 }
@@ -777,6 +824,7 @@ pub async fn clear_cache(Form(form): Form<ClearCacheForm>) -> Result<Response, W
         Ok(report) => {
             let outcome = Ok(report);
             Ok(views::page(
+                views::Nav::Settings,
                 "Settings",
                 settings_body(
                     &cfg,
@@ -793,6 +841,7 @@ pub async fn clear_cache(Form(form): Form<ClearCacheForm>) -> Result<Response, W
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Settings,
                     "Settings",
                     settings_body(
                         &cfg,
@@ -818,7 +867,7 @@ pub async fn clear_cache(Form(form): Form<ClearCacheForm>) -> Result<Response, W
 fn version_card(checked: Option<&Result<update::Build, String>>) -> Markup {
     let current = update::Build::current();
     html! {
-        section id="version" class="card" {
+        section class="card" {
             h2 { "Version" }
             (views::code_field("Running", &current.label()))
 
@@ -838,7 +887,7 @@ fn version_card(checked: Option<&Result<update::Build, String>>) -> Markup {
                         p class="warn-inline" { "An update is available." }
                         form method="post" action="/settings/update" {
                             button type="submit" class="button primary"
-                                   hx-confirm="Replace the binary and restart the daemon?" {
+                                   data-confirm="Replace the binary and restart the daemon?" {
                                 "Update and restart"
                             }
                             span class="hint" {
@@ -865,6 +914,7 @@ pub async fn check_update() -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
     let checked = update::latest().await.map_err(|error| format!("{error:#}"));
     Ok(views::page(
+        views::Nav::Settings,
         "Settings",
         settings_body(
             &cfg,
@@ -895,6 +945,7 @@ pub async fn telegram_test() -> Result<Markup, WebError> {
         })
         .map_err(|error| format!("{error:#}"));
     Ok(views::page(
+        views::Nav::Settings,
         "Settings",
         settings_body(
             &cfg,
@@ -912,10 +963,12 @@ pub async fn self_update() -> Result<Response, WebError> {
         Ok(update::Outcome::UpToDate(build)) => {
             let notice = format!("Already running the published build: {}", build.label());
             Ok(views::page(
+                views::Nav::Settings,
                 "Settings",
                 settings_body(
                     &cfg,
                     SettingsExtras {
+                        tab: Some("version"),
                         notice: Some(&notice),
                         ..Default::default()
                     },
@@ -941,10 +994,12 @@ pub async fn self_update() -> Result<Response, WebError> {
                 to.label()
             );
             Ok(views::page(
+                views::Nav::Settings,
                 "Settings",
                 settings_body(
                     &cfg,
                     SettingsExtras {
+                        tab: Some("version"),
                         notice: Some(&notice),
                         ..Default::default()
                     },
@@ -957,10 +1012,12 @@ pub async fn self_update() -> Result<Response, WebError> {
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Settings,
                     "Settings",
                     settings_body(
                         &cfg,
                         SettingsExtras {
+                            tab: Some("version"),
                             error: Some(&err),
                             ..Default::default()
                         },
@@ -993,10 +1050,12 @@ pub async fn github_keys_add(Form(form): Form<GithubKeyForm>) -> Result<Response
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             views::page(
+                views::Nav::Settings,
                 "Settings",
                 settings_body(
                     &cfg,
                     SettingsExtras {
+                        tab: Some("github"),
                         error: Some("A GitHub access token is required."),
                         ..Default::default()
                     },
@@ -1040,17 +1099,19 @@ pub async fn github_keys_add(Form(form): Form<GithubKeyForm>) -> Result<Response
     });
 
     match outcome {
-        Ok(()) => Ok(Redirect::to("/settings").into_response()),
+        Ok(()) => Ok(Redirect::to("/settings#github").into_response()),
         Err(error) => {
             let cfg = config::load_config()?;
             let err = format!("{error:#}");
             Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 views::page(
+                    views::Nav::Settings,
                     "Settings",
                     settings_body(
                         &cfg,
                         SettingsExtras {
+                            tab: Some("github"),
                             error: Some(&err),
                             ..Default::default()
                         },
@@ -1067,7 +1128,7 @@ pub async fn github_keys_delete(Path(id): Path<String>) -> Result<Response, WebE
         cfg.remove_key(&id);
         Ok(())
     })?;
-    Ok(Redirect::to("/settings").into_response())
+    Ok(Redirect::to("/settings#github").into_response())
 }
 
 /// Validate a stored key by asking GitHub who the token belongs to. Returns a
@@ -1220,7 +1281,7 @@ mod tests {
         config::save_config(&cfg).unwrap();
 
         // The handler is what actually renders the page.
-        let response = super::index().await.unwrap();
+        let response = super::index(Default::default()).await.unwrap();
         let rendered = response.0;
         assert!(rendered.contains("uc_client"), "client id is shown");
         assert!(
@@ -1490,7 +1551,7 @@ mod tests {
         let orphan = runs_dir.join("orphan-run.log");
         std::fs::write(&orphan, "stale build output").unwrap();
 
-        let rendered = super::index().await.unwrap().0;
+        let rendered = super::index(Default::default()).await.unwrap().0;
         assert!(rendered.contains("Disk &amp; cache"), "{rendered}");
         assert!(rendered.contains("/settings/clear-cache"), "{rendered}");
         assert!(rendered.contains("/f/cache-usage"), "{rendered}");

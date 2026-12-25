@@ -1,32 +1,29 @@
-/* webhookr admin UI — hand-written, no framework, no build step. */
+/* webhookr admin UI — hand-written, no framework, no build step.
+
+   Colour is reserved for run status: green, red, amber and blue always mean
+   succeeded, failed, needs a look, and running. Everything else, primary
+   buttons included, is drawn in ink, so a red tick is never competing with
+   decoration. */
 
 :root {
-  --bg: #0f1116;
-  --panel: #171a21;
-  --panel-2: #1e222b;
-  --border: #2a2f3a;
-  --text: #e6e8ee;
-  --muted: #949bab;
-  --accent: #5aa9ff;
-  --ok: #3fbf7f;
-  --fail: #ff6b6b;
-  --warn: #f0b34a;
-  --run: #5aa9ff;
-  --radius: 8px;
+  color-scheme: light dark;
+  --bg: light-dark(#edf1f3, #17212a);
+  --panel: light-dark(#ffffff, #1f2b35);
+  --panel-2: light-dark(#f4f7f8, #273641);
+  --border: light-dark(#d2dbe0, #364854);
+  --control: light-dark(#8696a0, #6c808d);
+  --text: light-dark(#14222c, #ecf2f5);
+  --muted: light-dark(#526570, #a3b5c0);
+  --ok: light-dark(#18794a, #62d296);
+  --fail: light-dark(#c0322b, #ff948b);
+  --warn: light-dark(#8a5700, #f3c063);
+  --run: light-dark(#1b60c4, #82bcff);
+  --focus: var(--run);
+  --radius: 10px;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
-
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f6f7f9;
-    --panel: #ffffff;
-    --panel-2: #f0f2f5;
-    --border: #d9dee6;
-    --text: #1b1f27;
-    --muted: #5c6474;
-    --accent: #1f6feb;
-  }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 
@@ -37,61 +34,78 @@ body {
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
-/* ----- layout ----------------------------------------------------------- */
+a { color: inherit; text-underline-offset: 0.18em; text-decoration-color: var(--control); }
+a:hover { text-decoration-color: currentColor; }
+h1, h2, h3 { line-height: 1.25; text-wrap: balance; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-.topbar {
+.skip-link { position: absolute; left: -999rem; }
+.skip-link:focus { left: 1rem; top: 1rem; z-index: 50; padding: 0.5rem; background: var(--panel); }
+
+/* ----- shell ------------------------------------------------------------ */
+
+body { display: grid; grid-template-columns: 15rem minmax(0, 1fr); min-height: 100vh; }
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
   display: flex;
-  align-items: center;
-  gap: 1.5rem;
-  padding: 0.75rem 1.25rem;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding: 1.25rem 0.75rem 1rem;
+  border-right: 1px solid var(--border);
 }
 
 .brand {
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--text);
+  padding: 0 0.65rem;
+  font-size: 1.2rem;
+  font-weight: 750;
+  letter-spacing: -0.03em;
   text-decoration: none;
-  font-size: 1.05rem;
 }
 
-.topbar nav { display: flex; gap: 1rem; flex-wrap: wrap; }
-.topbar nav a { color: var(--muted); text-decoration: none; }
-.topbar nav a:hover { color: var(--text); }
-
-main {
-  max-width: 60rem;
-  margin: 0 auto;
-  padding: 1.5rem 1.25rem 3rem;
-}
-
-.footer {
-  max-width: 60rem;
-  margin: 0 auto;
-  padding: 0 1.25rem 2rem;
+.sidebar nav { display: flex; flex-direction: column; gap: 1px; }
+.sidebar nav a {
   display: flex;
-  gap: 1rem;
-  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.65rem;
+  border-radius: 6px;
   color: var(--muted);
-  font-size: 0.8rem;
-  flex-wrap: wrap;
+  text-decoration: none;
 }
+.sidebar nav a:hover { color: var(--text); background: var(--panel-2); }
+.sidebar nav a[aria-current] { color: var(--text); background: var(--panel); font-weight: 600; }
 
-.warn-inline { color: var(--warn); }
+.nav-projects { flex: 1; min-height: 0; overflow-y: auto; padding-top: 1rem; border-top: 1px solid var(--border); }
+.nav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sidebar-foot { padding: 0 0.65rem; color: var(--muted); font-size: 0.78rem; }
+.sidebar-foot p { margin: 0.5rem 0 0; }
+.sidebar-foot .button { margin-left: -0.55rem; }
+
+main { width: 100%; max-width: 66rem; padding: 1.75rem 2rem 4rem; }
 
 .page-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
-  margin-bottom: 1rem;
+  margin-bottom: 1.25rem;
   flex-wrap: wrap;
 }
-
-.page-head h1 { margin: 0; font-size: 1.4rem; }
-.head-actions { display: flex; gap: 0.5rem; }
+.page-head h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0;
+  font-size: 1.6rem;
+  letter-spacing: -0.02em;
+  flex-wrap: wrap;
+}
+.page-head h1 a { text-decoration: none; }
+.page-head .meta { margin-top: 0.35rem; }
 
 /* ----- cards ------------------------------------------------------------ */
 
@@ -99,165 +113,292 @@ main {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 1.1rem 1.25rem;
-  margin-bottom: 1.1rem;
+  padding: 1.15rem 1.25rem;
+  margin-bottom: 1rem;
 }
+.card.flush { padding: 0; overflow: hidden; }
+.card h1 { margin: 0 0 0.75rem; font-size: 1.35rem; }
+.card h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+.card > :last-child, .fold-body > :last-child, #log-pane > :last-child { margin-bottom: 0; }
+.pad { padding: 1.15rem 1.25rem; margin: 0; }
+.empty { padding: 2.5rem 1.25rem; text-align: center; }
 
-.card h2 { margin: 0 0 0.85rem; font-size: 1rem; letter-spacing: 0.01em; }
-.card h1 { margin: 0 0 0.75rem; font-size: 1.3rem; }
-.empty { text-align: center; }
-.warn-card { border-color: var(--warn); }
-
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
-  gap: 1rem;
-  margin-bottom: 1.1rem;
-}
-
-.project-card { margin: 0; display: flex; flex-direction: column; gap: 0.5rem; }
-.project-card-head {
+.card-head, .entry-head {
   display: flex;
-  align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+  flex-wrap: wrap;
 }
-.project-card h3 { margin: 0; font-size: 1rem; }
-.project-card h3 a { color: var(--text); text-decoration: none; }
-.project-card h3 a:hover { color: var(--accent); }
+.card-head h2 { margin: 0; }
+
+/* One of several things stored in a card: a branch, an account. */
+.entry { padding: 0.9rem 0; border-top: 1px solid var(--border); }
+.entry-head { margin-bottom: 0.25rem; }
+.entry h3 { display: flex; align-items: center; gap: 0.5rem; margin: 0; font-size: 1rem; flex-wrap: wrap; }
+
+/* ----- project rows ----------------------------------------------------- */
+
+.project-list {
+  margin-bottom: 1.5rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.project-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 12rem auto;
+  align-items: center;
+  gap: 0.75rem 1.5rem;
+  padding: 1rem 1.25rem;
+}
+.project-row + .project-row { border-top: 1px solid var(--border); }
+/* Pinned, so a project with no history yet keeps its buttons in line. */
+.project-row > .actions { grid-column: 3; flex-wrap: nowrap; }
+.project-row h2 { display: flex; align-items: center; gap: 0.6rem; margin: 0; font-size: 1.05rem; flex-wrap: wrap; }
+.project-row h2 a { text-decoration: none; }
+.project-row h2 a:hover { text-decoration: underline; }
+.project-row .summary { margin-top: 0.15rem; }
+
+/* ----- run history strip ------------------------------------------------ */
+
+.history { display: flex; align-items: flex-end; gap: 3px; height: 2rem; }
+.project-row .history { justify-content: flex-end; }
+main > .history { height: 2.75rem; margin-bottom: 1.5rem; }
+.tick { flex: 0 1 5px; min-width: 2px; border-radius: 1px; background: var(--control); }
+main > .history .tick { flex-basis: 12px; }
+a.tick:hover { outline: 2px solid var(--text); outline-offset: 1px; }
+.tick-h1 { height: 20%; }
+.tick-h2 { height: 40%; }
+.tick-h3 { height: 60%; }
+.tick-h4 { height: 80%; }
+.tick-h5 { height: 100%; }
+.tick-ok { background: var(--ok); }
+.tick-fail { background: var(--fail); }
+.tick-warn { background: var(--warn); }
+.tick-run { background: var(--run); }
 
 /* ----- text ------------------------------------------------------------- */
 
 .muted { color: var(--muted); }
-.small { font-size: 0.82rem; }
-.mono { font-family: var(--mono); font-size: 0.85em; }
+.small { font-size: 0.85rem; }
+.mono { font-family: var(--mono); font-size: 0.86em; }
+.nowrap { white-space: nowrap; }
 .selectable { user-select: all; }
-.summary {
-  overflow-wrap: anywhere;
+.summary { margin: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 0.9rem; }
+.summary a { text-decoration: none; }
+.summary a:hover { text-decoration: underline; }
+.meta {
+  display: flex;
+  align-items: baseline;
+  gap: 0.15rem 1rem;
+  margin: 0.15rem 0 0;
   color: var(--muted);
-  margin: 0;
   font-size: 0.85rem;
+  flex-wrap: wrap;
 }
+.warn-inline { color: var(--warn); }
+.error { color: var(--fail); }
+.copy-row { display: flex; align-items: center; gap: 0.6rem; overflow-wrap: anywhere; }
 
 /* ----- fields ----------------------------------------------------------- */
 
-.field {
-  display: flex;
-  gap: 1rem;
-  padding: 0.4rem 0;
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-}
-.field:last-child { border-bottom: 0; }
-.field-label { color: var(--muted); min-width: 9rem; font-size: 0.85rem; }
-.field-value { overflow-wrap: anywhere; flex: 1; }
+.field { display: flex; gap: 0.15rem 1rem; padding: 0.35rem 0; flex-wrap: wrap; }
+.field-label { flex: 0 0 10rem; color: var(--muted); font-size: 0.9rem; }
+.field-value { flex: 1; min-width: 12rem; margin: 0; overflow-wrap: anywhere; }
 
-/* ----- badges ----------------------------------------------------------- */
+/* ----- status ----------------------------------------------------------- */
 
 .badge {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
   padding: 0.1rem 0.5rem;
-  border-radius: 999px;
-  font-size: 0.75rem;
-  font-weight: 600;
-  border: 1px solid currentColor;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  font: 600 0.78rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: 0;
   white-space: nowrap;
 }
-.badge-ok { color: var(--ok); }
-.badge-fail { color: var(--fail); }
-.badge-warn { color: var(--warn); }
-.badge-run { color: var(--run); }
-.badge-none { color: var(--muted); }
+.badge-ok, .dot-ok { color: var(--ok); }
+.badge-fail, .dot-fail { color: var(--fail); }
+.badge-warn, .dot-warn { color: var(--warn); }
+.badge-run, .dot-run { color: var(--run); }
+.badge-none, .dot-none { color: var(--muted); }
+
+.dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: currentColor; }
+.dot-none { background: none; border: 1.5px solid currentColor; }
+
+/* Only something in progress moves. */
+@media (prefers-reduced-motion: no-preference) {
+  .dot-run, .badge-run, .tick-run { animation: pulse 1.6s ease-in-out infinite; }
+}
+@keyframes pulse { 50% { opacity: 0.55; } }
 
 /* ----- buttons ---------------------------------------------------------- */
 
 .button {
   display: inline-block;
-  padding: 0.4rem 0.8rem;
+  padding: 0.4rem 0.85rem;
+  border: 1px solid var(--control);
   border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
+  background: var(--panel);
   color: var(--text);
   font: inherit;
-  font-size: 0.88rem;
+  font-size: 0.9rem;
+  font-weight: 550;
   text-decoration: none;
+  white-space: nowrap;
   cursor: pointer;
 }
-.button:hover { border-color: var(--accent); }
-.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.button:hover { background: var(--panel-2); border-color: var(--text); }
+.button:disabled { opacity: 0.5; cursor: not-allowed; }
+.button.primary { background: var(--text); border-color: var(--text); color: var(--panel); }
+.button.primary:hover { background: color-mix(in srgb, var(--text) 85%, var(--panel)); }
 .button.danger { color: var(--fail); }
 .button.danger:hover { border-color: var(--fail); }
-.button.small { padding: 0.2rem 0.55rem; font-size: 0.8rem; }
+.button.danger-solid { background: var(--fail); border-color: var(--fail); color: light-dark(#fff, #17212a); }
+.button.ghost { border-color: transparent; background: none; color: var(--muted); }
+.button.ghost:hover { color: var(--text); background: var(--panel-2); }
+.button.small { padding: 0.18rem 0.6rem; font-size: 0.82rem; }
 
 .actions, .form-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
 .actions form { margin: 0; }
 
-.link {
-  background: none;
-  border: 0;
-  color: var(--accent);
-  cursor: pointer;
-  font: inherit;
-  padding: 0.15rem 0;
-  text-align: left;
-}
+.link { padding: 0.2rem 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .link:hover { text-decoration: underline; }
+
+/* ----- tabs ------------------------------------------------------------- */
+
+.tabs {
+  display: flex;
+  gap: 1.4rem;
+  margin-bottom: 1.25rem;
+  border-bottom: 1px solid var(--border);
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.tabs a {
+  margin-bottom: -1px;
+  padding: 0.5rem 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.tabs a:hover { color: var(--text); }
+.tabs a[aria-current] { border-color: var(--text); color: var(--text); font-weight: 600; }
+.tabs a:focus-visible { outline-offset: -2px; }
+
+/* Arriving on /page#tab must not scroll the page header out of view. */
+.js [data-panel] { scroll-margin-top: 100vh; }
+.js [data-panel]:not([data-active]) { display: none; }
 
 /* ----- forms ------------------------------------------------------------ */
 
-.form fieldset {
+.form fieldset { margin: 0 0 1rem; padding: 0; border: 0; min-width: 0; }
+.form legend { padding: 0; margin-bottom: 0.75rem; font-size: 1.05rem; font-weight: 650; }
+.card .form fieldset { margin-top: 1.25rem; }
+.card .form legend { font-size: 1rem; }
+
+.project-form { max-width: 46rem; }
+.project-form > fieldset, .fold {
+  margin-bottom: 1rem;
+  padding: 1.15rem 1.25rem;
+  background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 1rem 1.1rem;
-  margin: 0 0 1.1rem;
 }
-.form legend { padding: 0 0.4rem; color: var(--muted); font-size: 0.85rem; }
+/* A legend sits on its fieldset's border unless it is floated. */
+.project-form > fieldset > legend { float: left; width: 100%; }
+.project-form > fieldset > legend + * { clear: both; }
 
-/* Extra-branch rows: a nested group inside the Extra branches fieldset. */
-.form fieldset.branch-row { background: var(--bg-soft, transparent); }
+.fold { padding: 0; }
+.fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0.8rem 1.25rem;
+  color: var(--text);
+  font-size: 1rem;
+  list-style: none;
+}
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::after {
+  content: "";
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(45deg);
+}
+.fold[open] > summary::after { transform: rotate(225deg); }
+.fold-title { font-weight: 650; }
+.fold-note { margin-left: auto; color: var(--muted); font-size: 0.88rem; text-align: right; }
+.fold-body { padding: 0.25rem 1.25rem 1.15rem; }
+fieldset .fold, .card .fold { background: none; margin-top: 1rem; }
+.project-form fieldset .fold { margin-bottom: 0; }
+
+.form fieldset.branch-row { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
 #branch-rows { margin-bottom: 0.8rem; }
 
-.form label { display: block; margin-bottom: 0.9rem; }
-.form label > span:first-child {
-  display: block;
-  margin-bottom: 0.3rem;
-  font-size: 0.88rem;
-  font-weight: 600;
-}
-.optional {
-  font-weight: 400;
-  color: var(--muted);
-  font-size: 0.78rem;
-  margin-left: 0.4rem;
+.form-actions.sticky {
+  position: sticky;
+  bottom: 0;
+  padding: 0.85rem 0;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
 }
 
-input[type="text"], input[type="password"], textarea {
+.form label { display: block; margin-bottom: 1rem; max-width: 46rem; }
+.form label > span:first-child { display: block; margin-bottom: 0.3rem; font-size: 0.92rem; font-weight: 600; }
+.optional { margin-left: 0.4rem; color: var(--muted); font-size: 0.82rem; font-weight: 400; }
+
+input:not([type="radio"], [type="checkbox"], [type="hidden"]), textarea, select {
   width: 100%;
-  padding: 0.45rem 0.6rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--control);
   border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--panel);
   color: var(--text);
   font: inherit;
 }
-textarea { font-family: var(--mono); font-size: 0.85rem; resize: vertical; }
-input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+input.mono { font-family: var(--mono); font-size: 0.88rem; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.75; }
+textarea { font-family: var(--mono); font-size: 0.88rem; resize: vertical; }
+input[type="number"] { max-width: 8rem; }
 
 .input-row { display: flex; gap: 0.4rem; align-items: center; }
-.input-row input { flex: 1; }
+.input-row input { flex: 1; min-width: 0; }
 
-.hint { display: block; color: var(--muted); font-size: 0.8rem; margin-top: 0.25rem; }
+.filters { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.filters select { width: auto; }
+
+.hint { display: block; margin-top: 0.25rem; color: var(--muted); font-size: 0.85rem; font-weight: 400; max-width: 46rem; }
 .hint.good { color: var(--ok); }
 .hint.warn { color: var(--warn); }
 .hint.bad { color: var(--fail); }
+.fold-body > .hint:first-child, .card > p.hint { margin: 0 0 1rem; }
 
-.radio-group { display: flex; flex-direction: column; gap: 0.5rem; }
-.radio, .checkbox { display: flex; gap: 0.6rem; align-items: flex-start; margin-bottom: 0; }
-/* The native circles/squares stay native; accent-color just retints them to
-   the theme so they stop being the browser's default blue. */
-.radio input, .checkbox input { margin-top: 0.28rem; accent-color: var(--accent); }
+.radio-group { display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 1rem; }
+.form label.radio {
+  display: flex;
+  gap: 0.7rem;
+  align-items: flex-start;
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.form label.radio:hover { border-color: var(--control); }
+.form label.radio:has(:checked) { border-color: var(--text); background: var(--panel-2); }
+.radio input { margin: 0.3rem 0 0; accent-color: var(--text); }
 .radio-text { display: flex; flex-direction: column; }
-.checkbox > span { display: flex; flex-direction: column; }
+.radio-text .hint { margin: 0; }
+.checkbox-label { font-size: 0.95rem; }
 
 /* ----- themed form components (views::dropdown / views::checkbox) -------- */
 
@@ -272,9 +413,9 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
   gap: 0.6rem;
   margin: 0;
   padding: 0.45rem 0.6rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control);
   border-radius: 6px;
-  background: var(--bg);
+  background: var(--panel);
   color: var(--text);
   font-size: 0.95rem;
   cursor: pointer;
@@ -282,9 +423,9 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 }
 /* Chrome still draws its own disclosure triangle over summaries. */
 .select-menu summary::-webkit-details-marker { display: none; }
-.select-menu summary:hover { border-color: var(--accent); }
+.select-menu summary:hover { border-color: var(--text); }
 .select-menu summary:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 /* Caret: a rotated corner of borders — no image, no inline style. */
@@ -307,9 +448,10 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
   z-index: 30;
   margin: 0;
   padding: 0.25rem;
-  background: var(--panel-2);
-  border: 1px solid var(--border);
+  background: var(--panel);
+  border: 1px solid var(--control);
   border-radius: 6px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
   max-height: 16rem;
   overflow-y: auto;
 }
@@ -324,7 +466,7 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
   font-size: 0.9rem;
   cursor: pointer;
 }
-.select-options label:hover { background: var(--bg); }
+.select-options label:hover { background: var(--panel-2); }
 /* The real radio stays in the tab order but out of sight; its state and
    focus are mirrored onto the visible span beside it. */
 .select-options input {
@@ -334,9 +476,9 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
   margin: 0;
   opacity: 0;
 }
-.select-options input:checked + span { color: var(--accent); font-weight: 600; }
+.select-options input:checked + span { color: var(--text); font-weight: 600; }
 .select-options input:focus-visible + span {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
   border-radius: 3px;
 }
@@ -352,7 +494,7 @@ label.checkbox {
   cursor: pointer;
 }
 /* Matches the spacing .form label gives every other control. */
-.form label.checkbox { margin-bottom: 0.9rem; }
+.form label.checkbox { margin-bottom: 1rem; }
 .checkbox .checkbox-input {
   position: absolute;
   width: 1.1rem;
@@ -367,13 +509,13 @@ label.checkbox {
   width: 1.1rem;
   height: 1.1rem;
   margin-top: 0.2rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control);
   border-radius: 4px;
-  background: var(--bg);
+  background: var(--panel);
 }
-label.checkbox:hover .checkbox-box { border-color: var(--accent); }
-/* The check is a rotated corner of borders; white on the accent fill matches
-   .button.primary, the app's existing white-on-accent pairing. */
+label.checkbox:hover .checkbox-box { border-color: var(--text); }
+/* The check is a rotated corner of borders, panel on ink like
+   .button.primary. */
 .checkbox .checkbox-box::after {
   content: "";
   position: absolute;
@@ -381,133 +523,100 @@ label.checkbox:hover .checkbox-box { border-color: var(--accent); }
   top: 0.14rem;
   width: 0.3rem;
   height: 0.55rem;
-  border-right: 2px solid #fff;
-  border-bottom: 2px solid #fff;
+  border-right: 2px solid var(--panel);
+  border-bottom: 2px solid var(--panel);
   transform: rotate(45deg);
   opacity: 0;
 }
 .checkbox .checkbox-input:checked + .checkbox-box {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--text);
+  border-color: var(--text);
 }
 .checkbox .checkbox-input:checked + .checkbox-box::after { opacity: 1; }
 .checkbox .checkbox-input:focus-visible + .checkbox-box {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
-/* ----- alerts ----------------------------------------------------------- */
+/* ----- alerts and dialogs ------------------------------------------------ */
 
 .alert {
-  padding: 0.6rem 0.8rem;
+  margin: 0 0 1rem;
+  padding: 0.7rem 0.9rem;
   border-radius: 6px;
-  border: 1px solid;
-  margin-bottom: 1rem;
+  background: color-mix(in srgb, currentColor 10%, transparent);
   overflow-wrap: anywhere;
 }
-.alert-error { color: var(--fail); border-color: var(--fail); }
-.alert-ok { color: var(--ok); border-color: var(--ok); }
-.alert-warn { color: var(--warn); border-color: var(--warn); }
-.error { color: var(--fail); }
+.alert-error { color: var(--fail); }
+.alert-ok { color: var(--ok); }
+.alert-warn { color: var(--warn); }
 
-/* ----- tables ----------------------------------------------------------- */
+.dialog {
+  width: min(28rem, calc(100vw - 2rem));
+  padding: 1.4rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+}
+.dialog::backdrop { background: rgb(10 18 24 / 0.55); }
+.dialog p { margin: 0 0 1.25rem; }
+.dialog .actions { justify-content: flex-end; }
+
+/* ----- tables and lists ------------------------------------------------- */
 
 .table-scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
-th, td {
-  text-align: left;
-  padding: 0.45rem 0.6rem;
-  border-bottom: 1px solid var(--border);
-  vertical-align: top;
-}
-th { color: var(--muted); font-size: 0.8rem; font-weight: 600; }
-td a { color: var(--accent); text-decoration: none; }
-td a:hover { text-decoration: underline; }
+th, td { padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+th { color: var(--muted); font-size: 0.85rem; font-weight: 500; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+.flush th:first-child, .flush td:first-child { padding-left: 1.25rem; }
+.flush th:last-child, .flush td:last-child { padding-right: 1.25rem; }
+.flush tbody tr:hover { background: var(--panel-2); }
+td.result { min-width: 14rem; overflow-wrap: anywhere; }
 
 .run-list { list-style: none; margin: 0; padding: 0; }
 .run-list li {
-  display: flex;
-  gap: 0.75rem;
-  align-items: center;
-  padding: 0.4rem 0;
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  align-items: baseline;
+  padding: 0.7rem 1.25rem;
   border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
 }
 .run-list li:last-child { border-bottom: 0; }
-.run-list a { color: var(--accent); text-decoration: none; font-family: var(--mono); font-size: 0.82rem; }
+.run-list .badge { justify-self: start; }
+.run-list .meta { grid-column: 2; }
+.run-result { overflow-wrap: anywhere; }
 
 /* ----- logs ------------------------------------------------------------- */
 
-/* Heading row for cards whose heading shares a line with a control; the
-   0.85rem matches the bottom margin .card h2 normally carries alone. */
-.card-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.85rem;
-  flex-wrap: wrap;
-}
-.card-head h2 { margin: 0; }
-
-.log-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  color: var(--muted);
-  font-size: 0.85rem;
-  cursor: pointer;
-  user-select: none;
-}
-.log-toggle input { margin: 0; accent-color: var(--accent); }
+.log-toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.88rem; cursor: pointer; }
+.log-toggle input { margin: 0; accent-color: var(--text); }
 
 .log {
-  background: var(--bg);
-  border: 1px solid var(--border);
+  max-height: 65vh;
+  margin: 0;
+  padding: 0.85rem 1rem;
+  overflow: auto;
   border-radius: 6px;
-  padding: 0.8rem;
-  overflow-x: auto;
-  max-height: 32rem;
-  overflow-y: auto;
-  font-family: var(--mono);
-  font-size: 0.8rem;
-  line-height: 1.45;
+  background: var(--bg);
+  font: 0.82rem/1.55 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: 0;
 }
+.log.cmd-preview { max-height: none; padding: 0.55rem 0.75rem; }
+#cmd-preview-wrap .field-label { display: block; margin-bottom: 0.3rem; }
 
 /* ----- directory browser ------------------------------------------------ */
 
-.browser { background: var(--panel-2); margin-top: 0.5rem; }
-.browser-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 0.75rem;
-  align-items: center;
-  margin-bottom: 0.6rem;
-  flex-wrap: wrap;
-}
+.browser { background: var(--panel-2); }
+.browser-head { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 0.6rem; flex-wrap: wrap; }
 .browser-shortcuts { display: flex; gap: 0.4rem; margin-bottom: 0.6rem; flex-wrap: wrap; }
-.browser-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: 16rem;
-  overflow-y: auto;
-}
-.browser-list li { padding: 0.1rem 0; }
+.browser-list { list-style: none; margin: 0; padding: 0; max-height: 16rem; overflow-y: auto; }
 /* A file row in the compose picker: name on the left, action on the right. */
-.browser-file {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0.15rem 0;
-  flex-wrap: wrap;
-}
+.browser-file { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.15rem 0; flex-wrap: wrap; }
 
-details summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; margin: 0.5rem 0; }
+details summary { margin: 0.75rem 0; color: var(--muted); font-size: 0.9rem; cursor: pointer; }
 
 /* ----- htmx indicators -------------------------------------------------- */
 /* htmx normally injects these as an inline <style>; we ship them here so the
@@ -515,8 +624,36 @@ details summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; marg
 .htmx-indicator { opacity: 0; transition: opacity 200ms ease-in; }
 .htmx-request .htmx-indicator { opacity: 1; }
 .htmx-request.htmx-indicator { opacity: 1; }
-.htmx-request button, .htmx-request.button { opacity: 0.6; }
+.htmx-request.button { opacity: 0.6; }
 
-.cmd-preview { max-height: none; margin: 0; white-space: pre-wrap; }
-#cmd-preview-wrap { margin-top: 0.75rem; }
-#cmd-preview-wrap .field-label { display: block; margin-bottom: 0.3rem; font-size: 0.85rem; }
+/* ----- narrow screens --------------------------------------------------- */
+
+@media (max-width: 62rem) {
+  .project-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .project-row .history { justify-content: flex-start; }
+  .project-row > .history, .project-row > .actions { grid-row: 2; grid-column: auto; }
+}
+
+@media (max-width: 48rem) {
+  body { display: block; }
+  .sidebar {
+    position: static;
+    height: auto;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 0.35rem 0.75rem;
+    padding: 0.75rem 1rem 0.5rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { padding: 0; }
+  .sidebar .nav-main { order: 1; flex: 1 0 100%; flex-direction: row; margin: 0 -0.6rem; overflow-x: auto; }
+  /* The dashboard lists the same projects; here they would bury the page. */
+  .sidebar .nav-projects, .sidebar-foot p { display: none; }
+  .sidebar-foot { margin-left: auto; padding: 0; }
+  main { padding: 1.25rem 1rem 3rem; }
+  .project-row { grid-template-columns: minmax(0, 1fr); }
+  .project-row > .history, .project-row > .actions { grid-row: auto; }
+  .run-list li { grid-template-columns: minmax(0, 1fr); row-gap: 0.25rem; }
+  .run-list .meta { grid-column: 1; }
+}

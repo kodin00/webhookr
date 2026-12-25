@@ -45,6 +45,7 @@ impl IntoResponse for WebError {
             format!("{:#}", self.error)
         };
         let body = super::views::page(
+            super::views::Nav::None,
             "Error",
             html! {
                 section class="card error-page" {
