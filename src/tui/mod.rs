@@ -1,14 +1,24 @@
 //! Interactive management TUI for webhookr.
 //!
-//! A menu-driven terminal UI for browsing, adding, editing, deleting,
-//! triggering, and inspecting the logs of webhook projects. It reads and
-//! writes the shared [`config`] file directly, so changes made here are picked
-//! up by the daemon on the next webhook.
+//! One home screen: projects on the left, the selected one's details on the
+//! right, and single keys that act on it. Everything else (the action list,
+//! confirmations, credentials) opens on top of that, or replaces it while it
+//! needs the whole terminal (the project form, server settings, a log).
+//!
+//! It reads and writes the shared [`config`] file directly, so changes made
+//! here are picked up by the daemon on the next webhook.
+//!
+//! This file holds the state and the key handling; [`render`] draws it.
+
+mod render;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -19,55 +29,39 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::{Frame, Terminal};
+use ratatui::widgets::ListState;
+use ratatui::Terminal;
 
-use crate::config::{self, webhook_url, AppConfig, ProjectConfig, PRESETS};
-use crate::disk;
-use crate::state;
-use crate::update;
+use crate::config::{self, AppConfig, ProjectConfig, PRESETS};
+use crate::state::{self, RunRecord};
 use crate::util;
 
-// ----- palette -----------------------------------------------------------
-
-const ACCENT: Color = Color::LightCyan;
-const MUTED: Color = Color::DarkGray;
-const GOOD: Color = Color::Green;
-const WARN: Color = Color::Yellow;
-const BAD: Color = Color::LightRed;
-const TEXT: Color = Color::Gray;
-
-// ----- menu --------------------------------------------------------------
-
-const MENU: [(&str, &str, &str); 12] = [
-    ("+", "Add project", "Register a checkout and deploy command"),
-    ("U", "Update app", "Clone or pull source, then deploy"),
-    (">", "Run deployment", "Deploy again without pulling source"),
-    ("=", "List projects", "Inspect configured webhook routes"),
-    ("~", "Edit project", "Change source or deployment settings"),
-    ("@", "Show secret", "Reveal or rotate webhook credentials"),
-    ("G", "Public domain", "Set domain used in webhook URLs"),
-    ("-", "Remove project", "Delete a configured route"),
-    ("#", "View run log", "Read output from the latest run"),
-    (
-        "W",
-        "Web UI & ports",
-        "Toggle web UI, change web UI or webhook port",
-    ),
-    (
-        "^",
-        "Update webhookr",
-        "Check for a newer build and install it",
-    ),
-    (
-        "C",
-        "Clear cache",
-        "Free VPS disk space (Docker build cache, unused resources, logs)",
-    ),
+/// Everything the home screen can do: `(key, name, description)`. The key
+/// works directly on the home screen, and Enter opens this list.
+///
+/// The first [`PROJECT_ACTIONS`] act on the selected project.
+const ACTIONS: [(char, &str, &str); 12] = [
+    ('u', "Pull & deploy", "Pull the branch, then run the deploy"),
+    ('r', "Redeploy", "Run the deploy again without pulling"),
+    ('l', "View log", "Output of the latest run, live while it runs"),
+    ('s', "Webhook & secret", "Payload URL and secret; rotate the secret"),
+    ('b', "Roll back", "Replay the latest successful run"),
+    ('e', "Edit project", "Source, deployment and trigger settings"),
+    ('d', "Remove project", "Delete the webhook route"),
+    ('a', "Add project", "Register a checkout and deploy command"),
+    ('w', "Server settings", "Web UI, ports and public domain"),
+    ('c', "Clear cache", "Free disk space: Docker cache, old run logs"),
+    ('v', "Update webhookr", "Install the published build if it is newer"),
+    ('q', "Quit", "Leave webhookr; the daemon keeps running"),
 ];
+const PROJECT_ACTIONS: usize = 7;
+
+/// Runs kept per project for the history strip.
+const HISTORY_RUNS: usize = 24;
+
+/// How much of a run's log to load: enough to scroll back through a build,
+/// without re-reading megabytes on every tick while one is running.
+const LOG_TAIL_BYTES: u64 = 512 * 1024;
 
 /// Launch the interactive management TUI (blocks until the user quits).
 pub fn run() -> Result<()> {
@@ -99,8 +93,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()>
     let mut app = App::new(config);
 
     loop {
-        // Refresh last-run status so the list stays current.
-        app.refresh_runs();
+        app.tick();
 
         terminal.draw(|f| app.render(f))?;
 
@@ -108,10 +101,13 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()>
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     // Ctrl-C always quits, as a friendly escape hatch.
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        break;
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        if key.code == KeyCode::Char('c') {
+                            break;
+                        }
+                        // Any other Ctrl chord is not the bare letter: Ctrl-U
+                        // must not be read as "pull & deploy".
+                        continue;
                     }
                     if app.on_key(key.code)? {
                         break;
@@ -129,26 +125,97 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()>
 /// Which screen is currently shown.
 #[allow(clippy::large_enum_variant)]
 enum Screen {
-    Menu,
-    List { mode: ListMode },
-    Wizard(Wizard),
-    ServerSettings(ServerSettings),
-    ConfirmDelete { index: usize },
+    Home,
+    /// The action list, over the home screen.
+    Actions { selected: usize },
+    /// A question about one project, over the home screen.
+    Confirm { ask: Ask, index: usize },
     ConfirmClearCache { all_images: bool },
     Key { index: usize },
-    Log { text: String, scroll: u16 },
+    Wizard(Wizard),
+    ServerSettings(ServerSettings),
+    Log(LogView),
+    Working(Task),
 }
 
-/// What the project-list screen does when a project is selected.
-#[derive(Clone, Copy)]
-enum ListMode {
-    Browse,
-    Edit,
-    Run,
-    Update,
+/// What a [`Screen::Confirm`] is asking about.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ask {
+    Deploy,
+    Redeploy,
+    Rollback,
     Remove,
-    Key,
-    Log,
+    RotateSecret,
+}
+
+impl Ask {
+    /// Deploys take Enter as a yes. Anything that destroys something wants a
+    /// deliberate `y`.
+    fn accepts(self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Char('y') | KeyCode::Char('Y') => true,
+            KeyCode::Enter => matches!(self, Ask::Deploy | Ask::Redeploy),
+            _ => false,
+        }
+    }
+}
+
+/// A child `webhookr` process whose output is shown once it finishes.
+struct Task {
+    label: &'static str,
+    output: Receiver<String>,
+}
+
+/// A scrollable log.
+struct LogView {
+    title: String,
+    text: String,
+    source: LogSource,
+    /// First visible row, in rows as wrapped for the current width.
+    scroll: usize,
+    /// Stay on the newest line as output arrives.
+    follow: bool,
+    /// Furthest `scroll` can go and rows per page, as last drawn.
+    max_scroll: usize,
+    page: usize,
+}
+
+enum LogSource {
+    /// Finished output; nothing left to read.
+    Fixed,
+    /// A run still in progress, re-read every tick.
+    Live { project_id: String, run_id: String },
+    /// A deploy was just launched and its run has not been recorded yet.
+    Starting(Launch),
+}
+
+struct Launch {
+    project_id: String,
+    /// The project's newest run before the launch, to tell the new one apart.
+    previous: Option<String>,
+    child: Child,
+    /// The child's stderr, for when it refuses to start a run at all.
+    errors: fs::File,
+}
+
+impl LogView {
+    fn new(title: String, text: String, source: LogSource) -> Self {
+        Self {
+            title,
+            text,
+            source,
+            scroll: 0,
+            follow: false,
+            max_scroll: 0,
+            page: 1,
+        }
+    }
+
+    fn scroll_to(&mut self, row: usize) {
+        self.scroll = row.min(self.max_scroll);
+        // Reaching the end resumes following; moving off it stops.
+        self.follow = self.scroll == self.max_scroll;
+    }
 }
 
 // ----- wizard ------------------------------------------------------------
@@ -174,11 +241,51 @@ enum BrowserTarget {
     WorkDir,
 }
 
-/// Step-by-step add/edit flow. The `id` is never edited by hand: it is derived
+/// The rows of the review step: one per [`step_group`], then Save.
+const REVIEW_SAVE: usize = 8;
+
+/// Which review row a step belongs to. Preset, compose file and profiles are
+/// one decision (how to deploy), so they share a row.
+fn step_group(step: Step) -> usize {
+    match step {
+        Step::Name => 0,
+        Step::Path => 1,
+        Step::Repository => 2,
+        Step::Branch => 3,
+        Step::WorkDir => 4,
+        Step::Preset | Step::Deploy | Step::Profiles => 5,
+        Step::Verify => 6,
+        Step::Triggers => 7,
+        Step::Confirm => REVIEW_SAVE,
+    }
+}
+
+/// The step that starts editing a review row.
+fn group_step(group: usize) -> Step {
+    [
+        Step::Name,
+        Step::Path,
+        Step::Repository,
+        Step::Branch,
+        Step::WorkDir,
+        Step::Preset,
+        Step::Verify,
+        Step::Triggers,
+    ][group]
+}
+
+/// Add/edit flow. Adding walks through every step and ends on the review;
+/// editing starts on the review, where any row can be opened on its own.
+///
+/// The `id` is never edited by hand: it is derived
 /// from the name on add, and immutable on edit.
 struct Wizard {
     editing: Option<usize>,
     step: Step,
+    /// Highlighted row of the review step.
+    review: usize,
+    /// A single row was opened from the review: leaving it returns there.
+    from_review: bool,
     name: Input,
     path: Input,
     repository: Input,
@@ -207,6 +314,8 @@ impl Wizard {
         Self {
             editing: None,
             step: Step::Name,
+            review: REVIEW_SAVE,
+            from_review: false,
             name: Input::new(""),
             path: Input::new(""),
             repository: Input::new(""),
@@ -232,7 +341,9 @@ impl Wizard {
     fn new_edit(p: &ProjectConfig, index: usize) -> Self {
         Self {
             editing: Some(index),
-            step: Step::Name,
+            step: Step::Confirm,
+            review: 0,
+            from_review: false,
             name: Input::new(&p.name),
             path: Input::new(&p.path),
             repository: Input::new(&p.repository),
@@ -252,6 +363,16 @@ impl Wizard {
             browser_target: BrowserTarget::Path,
             error: None,
             secret: p.secret.clone(),
+        }
+    }
+
+    /// Return to the review once the row opened from it is done, however it
+    /// was left (`from` is the row the key arrived on).
+    fn settle(&mut self, from: usize) {
+        if self.from_review && step_group(self.step) != from {
+            self.from_review = false;
+            self.browser = None;
+            self.step = Step::Confirm;
         }
     }
 }
@@ -499,21 +620,23 @@ fn home_or_root() -> PathBuf {
 struct App {
     config: AppConfig,
     screen: Screen,
-    menu_selected: usize,
     list_state: ListState,
     last_msg: Option<String>,
-    last_runs: HashMap<String, state::RunRecord>,
+    /// Recent runs per project id, newest first.
+    runs: HashMap<String, Vec<RunRecord>>,
+    /// Counts loop iterations, for the running indicator.
+    ticks: usize,
 }
 
 impl App {
     fn new(config: AppConfig) -> Self {
         let mut app = Self {
             config,
-            screen: Screen::Menu,
-            menu_selected: 0,
+            screen: Screen::Home,
             list_state: ListState::default(),
             last_msg: None,
-            last_runs: HashMap::new(),
+            runs: HashMap::new(),
+            ticks: 0,
         };
         if !app.config.projects.is_empty() {
             app.list_state.select(Some(0));
@@ -522,223 +645,327 @@ impl App {
         app
     }
 
-    /// Reload run history and index the newest run per project.
-    fn refresh_runs(&mut self) {
-        let mut map = HashMap::new();
-        // `load_runs` is sorted newest-first, so the first entry per project wins.
-        for run in state::load_runs() {
-            map.entry(run.project_id.clone()).or_insert(run);
+    /// One turn of the loop: pick up whatever changed outside the TUI.
+    fn tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        self.refresh_runs();
+        match std::mem::replace(&mut self.screen, Screen::Home) {
+            Screen::Working(task) => {
+                self.screen = match task.output.try_recv() {
+                    Ok(text) => {
+                        Screen::Log(LogView::new(task.label.to_string(), text, LogSource::Fixed))
+                    }
+                    Err(TryRecvError::Empty) => Screen::Working(task),
+                    Err(TryRecvError::Disconnected) => {
+                        self.last_msg = Some(format!("{} stopped unexpectedly", task.label));
+                        Screen::Home
+                    }
+                };
+            }
+            Screen::Log(mut view) => {
+                self.refresh_log(&mut view);
+                self.screen = Screen::Log(view);
+            }
+            other => self.screen = other,
         }
-        self.last_runs = map;
     }
 
-    fn status_for(&self, id: &str) -> &'static str {
-        match self.last_runs.get(id).map(|r| r.status.as_str()) {
-            Some("success") => "[ok] success",
-            Some("failed") => "[!!] failed",
-            Some("running") => "[>>] running",
-            Some(_) => "[??] unknown",
-            None => "[--] never",
+    /// Reload run history, grouped per project.
+    fn refresh_runs(&mut self) {
+        let mut runs: HashMap<String, Vec<RunRecord>> = HashMap::new();
+        for run in state::load_runs() {
+            let recent = runs.entry(run.project_id.clone()).or_default();
+            if recent.len() < HISTORY_RUNS {
+                recent.push(run);
+            }
         }
+        self.runs = runs;
+    }
+
+    fn latest(&self, project_id: &str) -> Option<&RunRecord> {
+        self.runs.get(project_id)?.first()
     }
 
     fn selected_index(&self) -> Option<usize> {
-        if self.config.projects.is_empty() {
-            None
-        } else {
-            Some(self.list_state.selected().unwrap_or(0))
-        }
+        let last = self.config.projects.len().checked_sub(1)?;
+        Some(self.list_state.selected().unwrap_or(0).min(last))
     }
 
-    fn select_next(&mut self) {
-        if self.config.projects.is_empty() {
+    /// Move the selection by `delta`, wrapping around.
+    fn move_selection(&mut self, delta: isize) {
+        let Some(current) = self.selected_index() else {
             return;
-        }
-        let i = match self.list_state.selected() {
-            Some(s) => (s + 1) % self.config.projects.len(),
-            None => 0,
         };
-        self.list_state.select(Some(i));
-    }
-
-    fn select_prev(&mut self) {
-        if self.config.projects.is_empty() {
-            return;
-        }
-        let len = self.config.projects.len();
-        let i = match self.list_state.selected() {
-            Some(0) | None => len - 1,
-            Some(s) => s - 1,
-        };
-        self.list_state.select(Some(i));
+        let count = self.config.projects.len() as isize;
+        let next = (current as isize + delta).rem_euclid(count);
+        self.list_state.select(Some(next as usize));
     }
 
     // ----- key dispatch -------------------------------------------------
 
     /// Returns `Ok(true)` when the app should quit.
+    ///
+    /// The screen is swapped out for `Home` while its handler runs, so a
+    /// handler puts back whatever should stay open.
     fn on_key(&mut self, key: KeyCode) -> Result<bool> {
-        match std::mem::replace(&mut self.screen, Screen::Menu) {
-            Screen::Menu => Ok(self.handle_menu(key)),
-            Screen::List { mode } => {
-                self.handle_list(key, mode)?;
-                Ok(false)
-            }
-            Screen::Wizard(w) => {
-                self.handle_wizard(key, w)?;
-                Ok(false)
-            }
-            Screen::ServerSettings(s) => {
-                self.handle_server_settings(key, s)?;
-                Ok(false)
-            }
-            Screen::ConfirmDelete { index } => {
-                self.handle_confirm(key, index)?;
-                Ok(false)
-            }
+        match std::mem::replace(&mut self.screen, Screen::Home) {
+            Screen::Home => return Ok(self.handle_home(key)),
+            Screen::Actions { selected } => return Ok(self.handle_actions(key, selected)),
+            Screen::Confirm { ask, index } => self.handle_confirm(key, ask, index)?,
             Screen::ConfirmClearCache { all_images } => {
-                self.handle_confirm_clear_cache(key, all_images);
-                Ok(false)
+                self.handle_confirm_clear_cache(key, all_images)
             }
-            Screen::Key { index } => {
-                self.handle_key(key, index)?;
-                Ok(false)
-            }
-            Screen::Log { text, scroll } => {
-                self.handle_log(key, text, scroll);
-                Ok(false)
-            }
+            Screen::Key { index } => self.handle_key(key, index),
+            Screen::Wizard(w) => self.handle_wizard(key, w)?,
+            Screen::ServerSettings(s) => self.handle_server_settings(key, s)?,
+            Screen::Log(view) => self.handle_log(key, view),
+            // Nothing to press while the child process works; Ctrl-C still quits.
+            Screen::Working(task) => self.screen = Screen::Working(task),
         }
+        Ok(false)
     }
 
-    fn handle_menu(&mut self, key: KeyCode) -> bool {
+    fn handle_home(&mut self, key: KeyCode) -> bool {
+        // A message answers the previous key; the next one clears it.
+        self.last_msg = None;
         match key {
-            KeyCode::Char('q') => return true,
-            KeyCode::Char('a') => self.activate_menu(0),
-            KeyCode::Char('u') => self.activate_menu(1),
-            KeyCode::Char('r') => self.activate_menu(2),
-            KeyCode::Char('p') => self.activate_menu(3),
-            KeyCode::Char('e') => self.activate_menu(4),
-            KeyCode::Char('s') => self.activate_menu(5),
-            KeyCode::Char('g') => self.activate_menu(6),
-            KeyCode::Char('d') => self.activate_menu(7),
-            KeyCode::Char('l') => self.activate_menu(8),
-            KeyCode::Char('w') => self.activate_menu(9),
-            // Past index 9 the digit shortcut cannot reach it: a single
-            // keypress only ever spells 1-9.
-            KeyCode::Char('v') => self.activate_menu(10),
-            KeyCode::Char('c') => self.activate_menu(11),
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.menu_selected = (self.menu_selected + 1) % MENU.len();
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Enter | KeyCode::Char('?') => {
+                // With no project to act on, start on "Add project".
+                let selected = match self.selected_index() {
+                    Some(_) => 0,
+                    None => PROJECT_ACTIONS,
+                };
+                self.screen = Screen::Actions { selected };
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.menu_selected = (self.menu_selected + MENU.len() - 1) % MENU.len();
+            KeyCode::Char('g') => {
+                self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 3));
             }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                if let Some(n) = c.to_digit(10) {
-                    let n = n as usize;
-                    if (1..=MENU.len()).contains(&n) {
-                        self.menu_selected = n - 1;
-                        self.activate_menu(n - 1);
-                    }
-                }
-            }
-            KeyCode::Enter => self.activate_menu(self.menu_selected),
+            KeyCode::Char(c) => return self.act(c),
             _ => {}
         }
         false
     }
 
-    fn activate_menu(&mut self, i: usize) {
-        match i {
-            0 => self.screen = Screen::Wizard(Wizard::new_add()),
-            1 => self.open_list(ListMode::Update),
-            2 => self.open_list(ListMode::Run),
-            3 => self.open_list(ListMode::Browse),
-            4 => self.open_list(ListMode::Edit),
-            5 => self.open_list(ListMode::Key),
-            6 => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 3)),
-            7 => self.open_list(ListMode::Remove),
-            8 => self.open_list(ListMode::Log),
-            9 => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 0)),
-            10 => self.self_update(),
-            11 => self.screen = Screen::ConfirmClearCache { all_images: false },
+    fn handle_actions(&mut self, key: KeyCode, selected: usize) -> bool {
+        let count = ACTIONS.len();
+        match key {
+            KeyCode::Esc => {}
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.screen = Screen::Actions {
+                    selected: (selected + 1) % count,
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.screen = Screen::Actions {
+                    selected: (selected + count - 1) % count,
+                }
+            }
+            KeyCode::Enter => return self.act(ACTIONS[selected].0),
+            KeyCode::Char(c) if ACTIONS.iter().any(|(k, _, _)| *k == c) => return self.act(c),
+            _ => self.screen = Screen::Actions { selected },
+        }
+        false
+    }
+
+    /// Run the action bound to `key`; see [`ACTIONS`]. Returns true to quit.
+    fn act(&mut self, key: char) -> bool {
+        match key {
+            'q' => return true,
+            'a' => self.screen = Screen::Wizard(Wizard::new_add()),
+            'w' => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 0)),
+            'c' => self.screen = Screen::ConfirmClearCache { all_images: false },
+            'v' => self.start_task("Update webhookr", &["update"]),
+            _ => {
+                if !ACTIONS[..PROJECT_ACTIONS].iter().any(|(k, _, _)| *k == key) {
+                    return false;
+                }
+                let Some(index) = self.selected_index() else {
+                    self.last_msg = Some("No projects yet. Press a to add one.".to_string());
+                    return false;
+                };
+                self.act_on_project(key, index);
+            }
+        }
+        false
+    }
+
+    fn act_on_project(&mut self, key: char, index: usize) {
+        let confirm = |ask| Screen::Confirm { ask, index };
+        match key {
+            'u' => self.screen = confirm(Ask::Deploy),
+            'r' => self.screen = confirm(Ask::Redeploy),
+            'd' => self.screen = confirm(Ask::Remove),
+            'b' if self.rollback_target(index).is_some() => self.screen = confirm(Ask::Rollback),
+            'b' => {
+                self.last_msg =
+                    Some("Can only roll back when the latest run succeeded".to_string());
+            }
+            'l' => self.open_log(index),
+            's' => self.screen = Screen::Key { index },
+            'e' => {
+                let wizard = Wizard::new_edit(&self.config.projects[index], index);
+                self.screen = Screen::Wizard(wizard);
+            }
             _ => {}
         }
     }
 
-    /// Check for a newer published build and install it.
+    // ----- child processes ------------------------------------------------
+
+    /// Run a `webhookr` subcommand and show its output when it finishes.
     ///
-    /// Shells out to `webhookr update` rather than calling the updater
-    /// here, for the same reason [`Self::trigger_project`] does: this loop is
-    /// synchronous and running on an async runtime's thread, so the async work
-    /// belongs in a child process. Blocking for the download is acceptable —
-    /// the TUI blocks on key events anyway, and there is nothing to draw
-    /// meanwhile.
-    fn self_update(&mut self) {
+    /// Shells out rather than calling the code here: this loop is synchronous
+    /// and running on an async runtime's thread, so the async work belongs in
+    /// a child process. A thread waits for it so the screen keeps drawing.
+    fn start_task(&mut self, label: &'static str, args: &[&str]) {
         let Ok(exe) = std::env::current_exe() else {
-            self.last_msg = Some("could not locate the webhookr binary".to_string());
+            self.last_msg = Some("Could not locate the webhookr binary".to_string());
             return;
         };
-        let output = std::process::Command::new(exe)
-            .arg("update")
-            .stdin(std::process::Stdio::null())
-            .output();
-
-        let text = match output {
-            Ok(output) => {
-                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-                let errors = String::from_utf8_lossy(&output.stderr);
-                if !errors.trim().is_empty() {
-                    text.push_str(&errors);
+        let mut command = Command::new(exe);
+        command.args(args).stdin(Stdio::null());
+        let (tx, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            let text = match command.output() {
+                Ok(output) => {
+                    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                    text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    if text.trim().is_empty() {
+                        text = "Finished without any output.".to_string();
+                    }
+                    text
                 }
-                if text.trim().is_empty() {
-                    text = "self-update produced no output".to_string();
-                }
-                text
-            }
-            Err(error) => format!("could not run self-update: {error}"),
-        };
-        self.screen = Screen::Log {
-            text: util::strip_ansi(&text),
-            scroll: 0,
-        };
+                Err(error) => format!("could not run webhookr: {error}"),
+            };
+            // The receiver is gone only if the TUI is quitting.
+            let _ = tx.send(util::strip_ansi(&text));
+        });
+        self.screen = Screen::Working(Task { label, output });
     }
 
-    fn run_clear_cache(&mut self, all_images: bool, dry_run: bool) {
-        let Ok(exe) = std::env::current_exe() else {
-            self.last_msg = Some("could not locate the webhookr binary".to_string());
-            return;
-        };
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("clear-cache").stdin(std::process::Stdio::null());
-        if all_images {
-            cmd.arg("--all");
-        }
-        if dry_run {
-            cmd.arg("--dry-run");
-        }
-
-        let text = match cmd.output() {
-            Ok(output) => {
-                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-                let errors = String::from_utf8_lossy(&output.stderr);
-                if !errors.trim().is_empty() {
-                    text.push_str(&errors);
-                }
-                if text.trim().is_empty() {
-                    text = "clear-cache produced no output".to_string();
-                }
-                text
+    /// Start a run of a project in a child process and open its log.
+    fn launch(&mut self, index: usize, args: &[&str]) {
+        let project = &self.config.projects[index];
+        let project_id = project.id.clone();
+        let launched = std::env::current_exe().and_then(|exe| {
+            let errors = scratch_file()?;
+            // Output goes to a file, never a pipe: the deploy must survive the
+            // TUI quitting, and writing to a closed pipe would kill it.
+            let mut command = Command::new(exe);
+            command
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(errors.try_clone()?);
+            // For the same reason it gets its own session: closing the
+            // terminal hangs up everything still attached to it.
+            // Safety: setsid is async-signal-safe and touches no memory.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
             }
-            Err(error) => format!("could not run clear-cache: {error}"),
-        };
-        self.screen = Screen::Log {
-            text: util::strip_ansi(&text),
-            scroll: 0,
-        };
+            Ok((command.spawn()?, errors))
+        });
+        match launched {
+            Ok((child, errors)) => {
+                let launch = Launch {
+                    previous: self.latest(&project_id).map(|run| run.id.clone()),
+                    project_id,
+                    child,
+                    errors,
+                };
+                let mut view = LogView::new(
+                    project.name.clone(),
+                    String::new(),
+                    LogSource::Starting(launch),
+                );
+                view.follow = true;
+                self.screen = Screen::Log(view);
+            }
+            Err(error) => self.last_msg = Some(format!("Could not start webhookr: {error}")),
+        }
+    }
+
+    // ----- confirmations --------------------------------------------------
+
+    /// The run a rollback of this project would replay: its newest, and only
+    /// when that succeeded and recorded a commit.
+    fn rollback_target(&self, index: usize) -> Option<&RunRecord> {
+        self.latest(&self.config.projects[index].id)
+            .filter(|run| run.status == "success" && run.commit.is_some())
+    }
+
+    fn handle_confirm(&mut self, key: KeyCode, ask: Ask, index: usize) -> Result<()> {
+        if ask.accepts(key) {
+            return self.confirmed(ask, index);
+        }
+        match key {
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') | KeyCode::Esc => {
+                if ask == Ask::RotateSecret {
+                    self.screen = Screen::Key { index };
+                }
+            }
+            _ => self.screen = Screen::Confirm { ask, index },
+        }
+        Ok(())
+    }
+
+    fn confirmed(&mut self, ask: Ask, index: usize) -> Result<()> {
+        let id = self.config.projects[index].id.clone();
+        match ask {
+            Ask::Deploy => self.launch(index, &["run", "--id", &id]),
+            Ask::Redeploy => self.launch(index, &["run", "--no-pull", "--id", &id]),
+            Ask::Rollback => {
+                let Some(run_id) = self.rollback_target(index).map(|run| run.id.clone()) else {
+                    self.last_msg = Some("The latest run changed; nothing rolled back".to_string());
+                    return Ok(());
+                };
+                // The database decision rides along as a flag because the
+                // child's stdin is null and an interactive restore prompt
+                // could never be answered. A dump the restore cannot find
+                // then fails the rollback run itself.
+                let db_flag = if self.config.projects[index].database.backups {
+                    "--yes"
+                } else {
+                    "--no-db"
+                };
+                self.launch(index, &["rollback", &id, "--to", &run_id, db_flag]);
+            }
+            Ask::Remove => {
+                self.config.remove(&id);
+                config::save_config(&self.config)?;
+                // The stored deploy secrets go with the project; the config is
+                // already saved, so a failed cleanup is reported, not fatal.
+                let cleanup = crate::secrets::update(|store| {
+                    store.remove_project(&id);
+                    Ok(())
+                });
+                self.last_msg = Some(match cleanup {
+                    Ok(()) => format!("Removed {id}"),
+                    Err(error) => {
+                        format!("Removed {id}, but not its stored secrets: {error:#}")
+                    }
+                });
+                self.list_state.select(self.selected_index());
+            }
+            Ask::RotateSecret => {
+                self.config.projects[index].secret = util::generate_secret();
+                config::save_config(&self.config)?;
+                self.screen = Screen::Key { index };
+            }
+        }
+        Ok(())
     }
 
     fn handle_confirm_clear_cache(&mut self, key: KeyCode, all_images: bool) {
+        let mut args = vec!["clear-cache"];
+        if all_images {
+            args.push("--all");
+        }
         match key {
             KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char(' ') => {
                 self.screen = Screen::ConfirmClearCache {
@@ -746,172 +973,113 @@ impl App {
                 };
             }
             KeyCode::Char('d') | KeyCode::Char('D') => {
-                self.run_clear_cache(all_images, true);
+                args.push("--dry-run");
+                self.start_task("Clear cache (dry run)", &args);
             }
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                self.run_clear_cache(all_images, false);
+                self.start_task("Clear cache", &args);
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.screen = Screen::Menu;
-            }
-            _ => {
-                self.screen = Screen::ConfirmClearCache { all_images };
-            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+            _ => self.screen = Screen::ConfirmClearCache { all_images },
         }
     }
 
-    fn open_list(&mut self, mode: ListMode) {
-        if !self.config.projects.is_empty() && self.list_state.selected().is_none() {
-            self.list_state.select(Some(0));
-        }
-        self.screen = Screen::List { mode };
-    }
-
-    fn handle_list(&mut self, key: KeyCode, mode: ListMode) -> Result<()> {
+    fn handle_key(&mut self, key: KeyCode, index: usize) {
         match key {
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Menu,
-            // `on_key` swaps the screen out for `Menu` before dispatching, so
-            // every arm that is not an explicit exit must put the list back —
-            // navigation included, or one j/k press would kick the operator
-            // out of the screen they are navigating.
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.select_next();
-                self.screen = Screen::List { mode };
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.screen = Screen::Confirm {
+                    ask: Ask::RotateSecret,
+                    index,
+                };
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.select_prev();
-                self.screen = Screen::List { mode };
+            _ => self.screen = Screen::Key { index },
+        }
+    }
+
+    // ----- log ------------------------------------------------------------
+
+    fn open_log(&mut self, index: usize) {
+        let project = &self.config.projects[index];
+        let Some(run) = self.latest(&project.id) else {
+            self.last_msg = Some(format!("{} has not run yet", project.name));
+            return;
+        };
+        let source = if run.status == "running" {
+            LogSource::Live {
+                project_id: project.id.clone(),
+                run_id: run.id.clone(),
             }
-            // Rollback targets the run the list is showing for the
-            // highlighted route, so it lives on the inspect screen; the
-            // one-shot action modes each exist to do a single thing on
-            // Enter. Back to the menu afterwards, because `last_msg` — the
-            // "started" / "can only roll back to a successful run" feedback —
-            // is drawn there.
-            KeyCode::Char('s') if matches!(mode, ListMode::Browse) => {
-                if let Some(index) = self.selected_index() {
-                    self.screen = Screen::Key { index };
+        } else {
+            LogSource::Fixed
+        };
+        let mut view = LogView::new(project.name.clone(), read_log(&run.id), source);
+        // Open at the end: that is where the result, or the error, is.
+        view.follow = true;
+        self.screen = Screen::Log(view);
+    }
+
+    /// Bring a log view up to date with the run it is showing.
+    fn refresh_log(&self, view: &mut LogView) {
+        let next = match &mut view.source {
+            LogSource::Fixed => return,
+            LogSource::Live { project_id, run_id } => {
+                view.text = read_log(run_id);
+                let running = self
+                    .runs
+                    .get(project_id.as_str())
+                    .and_then(|runs| runs.iter().find(|run| run.id == *run_id))
+                    .is_some_and(|run| run.status == "running");
+                if running {
+                    return;
+                }
+                LogSource::Fixed
+            }
+            LogSource::Starting(launch) => {
+                let started = self
+                    .latest(&launch.project_id)
+                    .filter(|run| Some(&run.id) != launch.previous.as_ref());
+                if let Some(run) = started {
+                    view.text = read_log(&run.id);
+                    LogSource::Live {
+                        project_id: launch.project_id.clone(),
+                        run_id: run.id.clone(),
+                    }
+                } else if matches!(launch.child.try_wait(), Ok(None)) {
+                    return;
                 } else {
-                    self.screen = Screen::List { mode };
+                    // Gone without recording a run: it refused to start (one
+                    // already in progress, a missing checkout), and why is on
+                    // its stderr.
+                    let mut reason = String::new();
+                    let _ = launch.errors.seek(SeekFrom::Start(0));
+                    let _ = launch.errors.read_to_string(&mut reason);
+                    view.text = format!("The run did not start.\n\n{}", util::strip_ansi(&reason));
+                    LogSource::Fixed
                 }
             }
-            KeyCode::Char('r') if matches!(mode, ListMode::Browse) => {
-                self.rollback_selected();
-                self.screen = Screen::Menu;
-            }
-            KeyCode::Enter => self.activate_project(mode),
-            _ => self.screen = Screen::List { mode },
-        }
-        Ok(())
+        };
+        view.source = next;
     }
 
-    fn activate_project(&mut self, mode: ListMode) {
-        let Some(i) = self.selected_index() else {
-            return;
-        };
-        match mode {
-            ListMode::Browse => {}
-            ListMode::Edit => {
-                let w = Wizard::new_edit(&self.config.projects[i], i);
-                self.screen = Screen::Wizard(w);
-            }
-            ListMode::Run => {
-                self.trigger_project(i, &["run", "--no-pull"]);
-                self.screen = Screen::Menu;
-            }
-            ListMode::Update => {
-                self.trigger_project(i, &["run"]);
-                self.screen = Screen::Menu;
-            }
-            ListMode::Remove => self.screen = Screen::ConfirmDelete { index: i },
-            ListMode::Key => self.screen = Screen::Key { index: i },
-            ListMode::Log => self.open_log(i),
+    fn handle_log(&mut self, key: KeyCode, mut view: LogView) {
+        match key {
+            KeyCode::Char('q') | KeyCode::Esc => return,
+            KeyCode::Char('j') | KeyCode::Down => view.scroll_to(view.scroll + 1),
+            KeyCode::Char('k') | KeyCode::Up => view.scroll_to(view.scroll.saturating_sub(1)),
+            KeyCode::PageDown | KeyCode::Char(' ') => view.scroll_to(view.scroll + view.page),
+            KeyCode::PageUp => view.scroll_to(view.scroll.saturating_sub(view.page)),
+            KeyCode::Home | KeyCode::Char('g') => view.scroll_to(0),
+            KeyCode::End | KeyCode::Char('G') => view.scroll_to(usize::MAX),
+            _ => {}
         }
-    }
-
-    fn trigger_project(&mut self, i: usize, args: &[&str]) {
-        let p = &self.config.projects[i];
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .args(args.iter().copied().chain(["--id", p.id.as_str()]))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
-        self.last_msg = Some(format!(
-            "{} started for {} — check the run log",
-            args[0], p.id
-        ));
-    }
-
-    /// Roll the highlighted route back to its newest run.
-    ///
-    /// The list shows exactly one run per route — the newest — so that run is
-    /// the rollback target: `r` redeploys the commit it recorded, through a
-    /// `webhookr rollback` child process for the same reason
-    /// [`Self::trigger_project`] shells out (this loop is synchronous on an
-    /// async runtime thread, so the awaits belong in the child). The database
-    /// decision rides along as a flag rather than being pre-flighted here:
-    /// `--yes` because the child's stdin is null and an interactive restore
-    /// prompt could never be answered, `--no-db` when the project has backups
-    /// off. A dump the restore cannot find then fails the rollback run
-    /// itself, which the next refresh surfaces in the list.
-    fn rollback_selected(&mut self) {
-        let Some(i) = self.selected_index() else {
-            return;
-        };
-        let p = &self.config.projects[i];
-        // Refreshed on every loop tick, so this is the very run whose status
-        // is drawn beside the route. Only a successful run with a recorded
-        // commit can be replayed; anything else gets the message instead of a
-        // child process doomed to refuse.
-        let rollbackable = self
-            .last_runs
-            .get(&p.id)
-            .filter(|run| run.status == "success" && run.commit.is_some());
-        let Some(run) = rollbackable else {
-            self.last_msg = Some("can only roll back to a successful run".to_string());
-            return;
-        };
-        let run_id = run.id.clone();
-        let db_flag = if p.database.backups {
-            "--yes"
-        } else {
-            "--no-db"
-        };
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg("rollback")
-                .arg(&p.id)
-                .arg("--to")
-                .arg(&run_id)
-                .arg(db_flag)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
-        self.last_msg = Some(format!("rollback started for {} — check the run log", p.id));
-    }
-
-    fn open_log(&mut self, i: usize) {
-        let p = &self.config.projects[i];
-        let text = match state::latest_run(&p.id) {
-            Some(run) => state::read_run_log(&run.id),
-            None => String::new(),
-        };
-        let text = if text.trim().is_empty() {
-            format!("No runs for {} yet.", p.id)
-        } else {
-            text
-        };
-        self.screen = Screen::Log { text, scroll: 0 };
+        self.screen = Screen::Log(view);
     }
 
     // ----- wizard handling ----------------------------------------------
 
     fn handle_wizard(&mut self, key: KeyCode, mut w: Wizard) -> Result<()> {
+        let from = step_group(w.step);
         // A directory browser is open: it owns the keys.
         if w.browser.is_some() {
             match key {
@@ -947,19 +1115,18 @@ impl App {
                 }
                 _ => {}
             }
+            w.settle(from);
             self.screen = Screen::Wizard(w);
             return Ok(());
         }
 
         match w.step {
             Step::Name => match key {
-                KeyCode::Esc => {
-                    self.screen = Screen::Menu;
-                    return Ok(());
-                }
+                KeyCode::Esc if w.from_review => w.step = Step::Confirm,
+                KeyCode::Esc => return Ok(()),
                 KeyCode::Enter => {
                     if w.name.value().trim().is_empty() {
-                        w.error = Some("name is required".to_string());
+                        w.error = Some("A name is required".to_string());
                     } else {
                         w.error = None;
                         w.step = Step::Path;
@@ -971,7 +1138,7 @@ impl App {
                 KeyCode::Esc => w.step = Step::Name,
                 KeyCode::Enter => {
                     if w.path.value().trim().is_empty() {
-                        w.error = Some("absolute checkout path is required".to_string());
+                        w.error = Some("An absolute checkout path is required".to_string());
                     } else {
                         w.error = None;
                         apply_git_autodetect(&mut w);
@@ -1093,8 +1260,24 @@ impl App {
                 _ => {}
             },
             Step::Confirm => match key {
+                // Editing began here, so there is no previous step: leave
+                // without saving.
+                KeyCode::Esc if w.editing.is_some() => return Ok(()),
                 KeyCode::Esc => w.step = Step::Triggers,
-                KeyCode::Enter => {
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+                    w.review = (w.review + 1) % (REVIEW_SAVE + 1);
+                }
+                KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+                    w.review = (w.review + REVIEW_SAVE) % (REVIEW_SAVE + 1);
+                }
+                KeyCode::Enter if w.review != REVIEW_SAVE => {
+                    w.error = None;
+                    w.from_review = true;
+                    w.step = group_step(w.review);
+                    self.screen = Screen::Wizard(w);
+                    return Ok(());
+                }
+                KeyCode::Enter | KeyCode::Char('s') => {
                     let name = w.name.value().trim().to_string();
                     let id = match w.editing {
                         Some(i) => self.config.projects[i].id.clone(),
@@ -1196,8 +1379,7 @@ impl App {
                             self.config.upsert(project);
                             config::save_config(&self.config)?;
                             if w.editing.is_some() {
-                                self.last_msg = Some("project saved".to_string());
-                                self.screen = Screen::Menu;
+                                self.last_msg = Some("Project saved".to_string());
                             } else if let Some(index) = self
                                 .config
                                 .projects
@@ -1205,13 +1387,9 @@ impl App {
                                 .position(|p| p.id == project_id)
                             {
                                 self.list_state.select(Some(index));
-                                self.last_msg = Some(
-                                    "project added — webhook URL & deploy key ready".to_string(),
-                                );
+                                // The next step is pasting these into GitHub.
+                                self.last_msg = Some("Project added".to_string());
                                 self.screen = Screen::Key { index };
-                            } else {
-                                self.last_msg = Some("project added".to_string());
-                                self.screen = Screen::Menu;
                             }
                         }
                         Err(e) => {
@@ -1224,6 +1402,7 @@ impl App {
                 _ => {}
             },
         }
+        w.settle(from);
         self.screen = Screen::Wizard(w);
         Ok(())
     }
@@ -1289,10 +1468,7 @@ impl App {
 
     fn handle_server_settings(&mut self, key: KeyCode, mut s: ServerSettings) -> Result<()> {
         match key {
-            KeyCode::Esc => {
-                self.screen = Screen::Menu;
-                return Ok(());
-            }
+            KeyCode::Esc => return Ok(()),
             KeyCode::Up | KeyCode::BackTab => {
                 s.focused = (s.focused + 4) % 5;
             }
@@ -1322,7 +1498,6 @@ impl App {
                 4 if key == KeyCode::Enter => match self.save_server_settings(&s) {
                     Ok(msg) => {
                         self.last_msg = Some(msg);
-                        self.screen = Screen::Menu;
                         return Ok(());
                     }
                     Err(err) => s.error = Some(format!("{err:#}")),
@@ -1369,1251 +1544,26 @@ impl App {
             (false, false) => "settings saved".to_string(),
         })
     }
-
-    // ----- confirm-delete handling --------------------------------------
-
-    fn handle_confirm(&mut self, key: KeyCode, index: usize) -> Result<()> {
-        match key {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                let id = self.config.projects[index].id.clone();
-                self.config.remove(&id);
-                config::save_config(&self.config)?;
-                // The stored deploy secrets go with the project; the config is
-                // already saved, so a failed cleanup is logged, not fatal.
-                if let Err(error) = crate::secrets::update(|store| {
-                    store.remove_project(&id);
-                    Ok(())
-                }) {
-                    eprintln!("webhookr: could not remove stored secrets for {id}: {error:#}");
-                }
-                self.last_msg = Some(format!("deleted {id}"));
-                self.list_state.select(if self.config.projects.is_empty() {
-                    None
-                } else {
-                    Some(index.min(self.config.projects.len() - 1))
-                });
-                self.screen = Screen::Menu;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.screen = Screen::Menu;
-            }
-            _ => self.screen = Screen::ConfirmDelete { index },
-        }
-        Ok(())
-    }
-
-    // ----- key (secret) handling ----------------------------------------
-
-    fn handle_key(&mut self, key: KeyCode, index: usize) -> Result<()> {
-        match key {
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Menu,
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                self.config.projects[index].secret = util::generate_secret();
-                config::save_config(&self.config)?;
-                self.last_msg = Some("secret rotated".to_string());
-                self.screen = Screen::Key { index };
-            }
-            _ => self.screen = Screen::Key { index },
-        }
-        Ok(())
-    }
-
-    // ----- log handling --------------------------------------------------
-
-    fn handle_log(&mut self, key: KeyCode, text: String, scroll: u16) {
-        match key {
-            KeyCode::Char('q') | KeyCode::Esc => self.screen = Screen::Menu,
-            KeyCode::Char('j') | KeyCode::Down => {
-                let max = (text.lines().count() as u16).saturating_sub(1);
-                self.screen = Screen::Log {
-                    text,
-                    scroll: (scroll + 1).min(max),
-                };
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.screen = Screen::Log {
-                    text,
-                    scroll: scroll.saturating_sub(1),
-                };
-            }
-            _ => self.screen = Screen::Log { text, scroll },
-        }
-    }
-
-    // ----- rendering -----------------------------------------------------
-
-    fn render(&mut self, f: &mut Frame) {
-        match std::mem::replace(&mut self.screen, Screen::Menu) {
-            Screen::Menu => {
-                self.render_menu(f);
-                self.screen = Screen::Menu;
-            }
-            Screen::List { mode } => {
-                self.render_list(f, mode);
-                self.screen = Screen::List { mode };
-            }
-            Screen::Wizard(w) => {
-                self.render_wizard(f, &w);
-                self.screen = Screen::Wizard(w);
-            }
-            Screen::ServerSettings(s) => {
-                self.render_server_settings(f, &s);
-                self.screen = Screen::ServerSettings(s);
-            }
-            Screen::ConfirmDelete { index } => {
-                self.render_confirm(f, index);
-                self.screen = Screen::ConfirmDelete { index };
-            }
-            Screen::ConfirmClearCache { all_images } => {
-                self.render_confirm_clear_cache(f, all_images);
-                self.screen = Screen::ConfirmClearCache { all_images };
-            }
-            Screen::Key { index } => {
-                self.render_key(f, index);
-                self.screen = Screen::Key { index };
-            }
-            Screen::Log { text, scroll } => {
-                self.render_log(f, &text, scroll);
-                self.screen = Screen::Log { text, scroll };
-            }
-        }
-    }
-
-    fn render_menu(&self, f: &mut Frame) {
-        let area = f.area().inner(Margin {
-            horizontal: 1,
-            vertical: 1,
-        });
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(6),
-                Constraint::Min(7),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .split(area);
-
-        let domain_url = self
-            .config
-            .domain
-            .as_deref()
-            .and_then(config::domain_base_url);
-        let banner = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    "WEBHOOKR",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" // CONTROL PLANE", Style::default().fg(TEXT)),
-                Span::styled(
-                    format!("    v{}", update::Build::current().label()),
-                    Style::default().fg(MUTED),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("listen  ", Style::default().fg(MUTED)),
-                Span::styled(self.config.listen_addr.clone(), Style::default().fg(WARN)),
-                Span::styled("    web ui  ", Style::default().fg(MUTED)),
-                Span::styled(
-                    self.config.web.listen_addr.clone(),
-                    Style::default().fg(ACCENT),
-                ),
-                Span::raw(" "),
-                if self.config.web.enabled {
-                    Span::styled("[on]", Style::default().fg(GOOD))
-                } else {
-                    Span::styled("[off]", Style::default().fg(MUTED))
-                },
-                Span::styled("    routes  ", Style::default().fg(MUTED)),
-                Span::styled(
-                    format!("{:02}", self.config.projects.len()),
-                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("domain  ", Style::default().fg(MUTED)),
-                match domain_url {
-                    Some(url) => Span::styled(url, Style::default().fg(GOOD)),
-                    None => Span::styled(
-                        "not set — press [g] or [w] to configure",
-                        Style::default().fg(MUTED),
-                    ),
-                },
-            ]),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    " webhook routing console ",
-                    Style::default().fg(ACCENT),
-                ))
-                .border_style(Style::default().fg(MUTED)),
-        );
-        f.render_widget(banner, chunks[0]);
-
-        let items: Vec<ListItem> = MENU
-            .iter()
-            .enumerate()
-            .map(|(i, (mark, label, description))| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(MUTED)),
-                    Span::styled(
-                        format!("[{mark}]"),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  {label:<18}"), Style::default().fg(TEXT)),
-                    Span::styled(*description, Style::default().fg(MUTED)),
-                ]))
-            })
-            .collect();
-        let list = List::new(items)
-            .block(
-                Block::default()
-                    .borders(Borders::LEFT | Borders::RIGHT)
-                    .title(Span::styled(" actions ", Style::default().fg(MUTED)))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .highlight_style(
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
-        let mut state = ListState::default();
-        state.select(Some(self.menu_selected));
-        f.render_stateful_widget(list, chunks[1], &mut state);
-
-        if let Some(m) = &self.last_msg {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("* ", Style::default().fg(GOOD).add_modifier(Modifier::BOLD)),
-                    Span::styled(m.as_str(), Style::default().fg(GOOD)),
-                ])),
-                chunks[2],
-            );
-        }
-        f.render_widget(
-            Paragraph::new(key_hints(&[
-                ("j/k", "move"),
-                ("enter", "select"),
-                ("1-9/g/w/v/c", "jump"),
-                ("q", "quit"),
-            ])),
-            chunks[3],
-        );
-    }
-
-    fn render_list(&mut self, f: &mut Frame, mode: ListMode) {
-        let title = match mode {
-            ListMode::Browse => " routes // inspect ",
-            ListMode::Edit => " routes // select to edit ",
-            ListMode::Run => " routes // select to run ",
-            ListMode::Update => " routes // select to update ",
-            ListMode::Remove => " routes // select to remove ",
-            ListMode::Key => " routes // select for secret ",
-            ListMode::Log => " routes // select for log ",
-        };
-
-        let area = f.area().inner(Margin {
-            horizontal: 1,
-            vertical: 1,
-        });
-        let v = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(1)])
-            .split(area);
-        let h = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(v[0]);
-
-        let items: Vec<ListItem> = if self.config.projects.is_empty() {
-            vec![ListItem::new(Line::from(vec![
-                Span::styled("[--] ", Style::default().fg(MUTED)),
-                Span::styled("No routes configured", Style::default().fg(TEXT)),
-            ]))]
-        } else {
-            self.config
-                .projects
-                .iter()
-                .map(|p| {
-                    let status = self.status_for(&p.id);
-                    ListItem::new(Line::from(vec![
-                        Span::styled("/", Style::default().fg(MUTED)),
-                        Span::styled(
-                            p.id.as_str(),
-                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled("  ", Style::default()),
-                        Span::styled(p.name.as_str(), Style::default().fg(TEXT)),
-                        Span::styled("  ", Style::default()),
-                        Span::styled(status, Style::default().fg(status_color(status))),
-                    ]))
-                })
-                .collect()
-        };
-        let list = List::new(items)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(title)
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .highlight_style(
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
-        f.render_stateful_widget(list, h[0], &mut self.list_state);
-
-        let detail = Paragraph::new(self.detail_text())
-            .style(Style::default().fg(TEXT))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(" route detail ", Style::default().fg(ACCENT)))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .wrap(Wrap { trim: true });
-        f.render_widget(detail, h[1]);
-
-        let hint = match mode {
-            ListMode::Browse => vec![
-                ("j/k", "move"),
-                ("s", "deploy key"),
-                ("r", "rollback"),
-                ("esc", "back"),
-            ],
-            ListMode::Edit => vec![("enter", "edit"), ("esc", "back")],
-            ListMode::Run => vec![("enter", "run"), ("esc", "back")],
-            ListMode::Update => vec![("enter", "update"), ("esc", "back")],
-            ListMode::Remove => vec![("enter", "remove"), ("esc", "back")],
-            ListMode::Key => vec![("enter", "show secret"), ("esc", "back")],
-            ListMode::Log => vec![("enter", "view log"), ("esc", "back")],
-        };
-        f.render_widget(Paragraph::new(key_hints(&hint)), v[1]);
-    }
-
-    fn detail_text(&self) -> Vec<Line<'static>> {
-        let Some(i) = self.selected_index() else {
-            return vec![Line::from(Span::styled(
-                "Select a route to inspect its configuration.",
-                Style::default().fg(MUTED),
-            ))];
-        };
-        let p = &self.config.projects[i];
-        let mut lines = vec![
-            field_line("id", &p.id),
-            field_line("name", &p.name),
-            field_line("path", &p.path),
-            field_line("source", display_or_dash(&p.repository)),
-            field_line("branch", &p.branch),
-        ];
-        if !p.working_dir.trim().is_empty() {
-            lines.push(field_line("workdir", &p.working_dir));
-        }
-        lines.extend([
-            field_line("deploy", p.preset_label()),
-            if p.uses_compose() {
-                field_line("compose", &p.compose_file)
-            } else {
-                field_line("command", &p.command)
-            },
-            field_line("verify", &p.verify_mode),
-            field_line("webhook", &webhook_url(&self.config, &p.id)),
-        ]);
-        if !p.env_file.trim().is_empty() {
-            lines.push(field_line("env file", &p.env_file));
-        }
-        if !p.compose_project.trim().is_empty() {
-            lines.push(field_line("compose -p", &p.compose_project));
-        }
-        for t in p.targets().iter().skip(1) {
-            let mut s = t.preset_label().to_string();
-            if t.uses_compose() {
-                s.push_str(&format!(" · {}", t.compose_file));
-            }
-            if !t.env_file.trim().is_empty() {
-                s.push_str(&format!(" · env {}", t.env_file));
-            }
-            if !t.compose_project.trim().is_empty() {
-                s.push_str(&format!(" · -p {}", t.compose_project));
-            }
-            lines.push(field_line(&format!("+ {}", t.branch), &s));
-        }
-        if !p.branches.is_empty() {
-            lines.push(field_line(
-                "branches",
-                "manage with `webhookr branch ...` or the web UI",
-            ));
-        }
-        let last_line = match self.last_runs.get(&p.id) {
-            Some(r) => {
-                let mut s = format!("{} ({}ms) {}", r.status, r.duration_ms, r.message);
-                if let Some(branch) = r.branch.as_deref().filter(|b| !b.trim().is_empty()) {
-                    s.push_str(&format!(" · {branch}"));
-                }
-                if let Some(trigger) = r.triggered_by.as_deref() {
-                    s.push_str(&format!(" · {trigger}"));
-                }
-                field_line("last run", &s)
-            }
-            None => field_line("last run", "never"),
-        };
-        lines.push(last_line);
-        lines
-    }
-
-    fn render_wizard(&self, f: &mut Frame, w: &Wizard) {
-        let area = f.area().inner(Margin {
-            horizontal: 1,
-            vertical: 1,
-        });
-        let v = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(4),
-                Constraint::Min(3),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .split(area);
-
-        let title = if w.editing.is_some() {
-            "EDIT ROUTE"
-        } else {
-            "ADD ROUTE"
-        };
-        let header = Paragraph::new(vec![
-            Line::from(Span::styled(
-                title,
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )),
-            step_progress(w),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    " setup // guided ",
-                    Style::default().fg(MUTED),
-                ))
-                .border_style(Style::default().fg(MUTED)),
-        );
-        f.render_widget(header, v[0]);
-
-        if let Some(b) = &w.browser {
-            self.render_browser(f, v[1], b);
-        } else {
-            match w.step {
-                Step::Name => {
-                    let id = slugify(w.name.value());
-                    self.render_text_body(
-                        f,
-                        v[1],
-                        "Name",
-                        w.name.value(),
-                        w.name.cursor,
-                        Some(format!("id: {id}")),
-                    );
-                }
-                Step::Path => self.render_text_body(
-                    f,
-                    v[1],
-                    "Checkout path",
-                    w.path.value(),
-                    w.path.cursor,
-                    Some(
-                        "absolute destination path; press Tab to browse existing folders"
-                            .to_string(),
-                    ),
-                ),
-                Step::Repository => {
-                    let note = if w.repo_autodetected {
-                        "auto-detected from git origin (press enter to keep, or edit)"
-                    } else {
-                        "optional Git URL; used to clone when the checkout path is absent"
-                    };
-                    self.render_text_body(
-                        f,
-                        v[1],
-                        "Repository",
-                        w.repository.value(),
-                        w.repository.cursor,
-                        Some(note.to_string()),
-                    );
-                }
-                Step::Branch => self.render_text_body(
-                    f,
-                    v[1],
-                    "Branch",
-                    w.branch.value(),
-                    w.branch.cursor,
-                    Some("git branch to pull before running the command".to_string()),
-                ),
-                Step::WorkDir => self.render_text_body(
-                    f,
-                    v[1],
-                    "Working directory",
-                    w.working_dir.value(),
-                    w.working_dir.cursor,
-                    Some(
-                        "optional subdir (e.g. apps/api) or absolute path where deploy runs; blank = project root (Tab to browse)"
-                            .to_string(),
-                    ),
-                ),
-                Step::Preset => self.render_presets(f, v[1], w),
-                Step::Deploy => {
-                    if PRESETS[w.preset].0 == "custom" {
-                        self.render_text_body(
-                            f,
-                            v[1],
-                            "Command",
-                            w.command.value(),
-                            w.command.cursor,
-                            Some("shell command to run from the working directory".to_string()),
-                        );
-                    } else {
-                        self.render_text_body(
-                            f,
-                            v[1],
-                            "Compose file",
-                            w.compose_file.value(),
-                            w.compose_file.cursor,
-                            Some(
-                                "relative path, e.g. compose.yaml or deploy/production.yml"
-                                    .to_string(),
-                            ),
-                        );
-                    }
-                }
-                Step::Profiles => self.render_text_body(
-                    f,
-                    v[1],
-                    "Compose profiles",
-                    w.compose_profiles.value(),
-                    w.compose_profiles.cursor,
-                    Some("optional comma-separated profiles, e.g. web,worker".to_string()),
-                ),
-                Step::Verify => self.render_verify(f, v[1], w),
-                Step::Triggers => self.render_triggers(f, v[1], w),
-                Step::Confirm => self.render_confirm_wizard(f, v[1], w),
-            }
-        }
-
-        if let Some(e) = &w.error {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
-                    Span::styled(e.as_str(), Style::default().fg(BAD)),
-                ])),
-                v[2],
-            );
-        }
-        f.render_widget(Paragraph::new(wizard_hints(w)), v[3]);
-    }
-
-    fn render_text_body(
-        &self,
-        f: &mut Frame,
-        area: Rect,
-        label: &str,
-        value: &str,
-        cursor: usize,
-        sub: Option<String>,
-    ) {
-        let mut lines: Vec<Line<'static>> = vec![
-            Line::from(Span::styled(
-                label.to_string(),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )),
-            Line::raw(""),
-            input_line(value, cursor),
-        ];
-        if let Some(s) = sub {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(s, Style::default().fg(MUTED))));
-        }
-        let para = Paragraph::new(lines)
-            .style(Style::default().fg(TEXT))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" input // {} ", label.to_ascii_lowercase()))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .wrap(Wrap { trim: true });
-        f.render_widget(para, area);
-    }
-
-    fn render_verify(&self, f: &mut Frame, area: Rect, w: &Wizard) {
-        let options = [
-            ("github", "verify X-Hub-Signature-256 (GitHub webhooks)"),
-            ("token", "verify X-Webhookr-Key header (any sender)"),
-        ];
-        let items: Vec<ListItem> = options
-            .iter()
-            .enumerate()
-            .map(|(i, (name, desc))| {
-                let mark = if i == w.verify { "[x] " } else { "[ ] " };
-                let style = if i == w.verify {
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(MUTED)
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{mark}{name}"), style),
-                    Span::raw("   "),
-                    Span::styled(*desc, Style::default().fg(MUTED)),
-                ]))
-            })
-            .collect();
-        let list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(" verification ", Style::default().fg(ACCENT)))
-                .border_style(Style::default().fg(MUTED)),
-        );
-        f.render_widget(list, area);
-    }
-
-    fn render_triggers(&self, f: &mut Frame, area: Rect, w: &Wizard) {
-        let opts = [
-            (
-                '1',
-                &w.trigger_push,
-                "push",
-                "a push to the configured branch",
-            ),
-            (
-                '2',
-                &w.trigger_merge,
-                "merge",
-                "a pull request closed and merged",
-            ),
-        ];
-        let mut items: Vec<ListItem> = opts
-            .iter()
-            .map(|(key, on, name, desc)| {
-                let mark = if **on { "[x] " } else { "[ ] " };
-                let style = if **on {
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(MUTED)
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("({key}) {mark}{name}"), style),
-                    Span::raw("   "),
-                    Span::styled(*desc, Style::default().fg(MUTED)),
-                ]))
-            })
-            .collect();
-        // The merge-sources field shares this step: Tab moves the keys between
-        // the toggles and the text input, whose cursor shows while editing.
-        let label = if w.merge_edit {
-            "merge from branches (editing)"
-        } else {
-            "merge from branches"
-        };
-        let value = w.merge_sources.value();
-        let mut merge_line = vec![
-            Span::styled("(tab) ", Style::default().fg(MUTED)),
-            Span::styled(
-                label.to_string(),
-                if w.merge_edit {
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(MUTED)
-                },
-            ),
-            Span::raw("   "),
-        ];
-        merge_line.extend(if value.trim().is_empty() {
-            vec![Span::styled(
-                "any (the default)".to_string(),
-                Style::default().fg(MUTED),
-            )]
-        } else if w.merge_edit {
-            input_line(value, w.merge_sources.cursor).spans
-        } else {
-            vec![Span::raw(value.to_string())]
-        });
-        items.push(ListItem::new(Line::from(merge_line)));
-        let note = if w.trigger_push || w.trigger_merge {
-            "selected events only deploy; everything else is ignored"
-        } else {
-            "none selected = deploy on every delivery (the default)"
-        };
-        let list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    " deployment triggers ",
-                    Style::default().fg(ACCENT),
-                ))
-                .border_style(Style::default().fg(MUTED)),
-        );
-        f.render_widget(list, area);
-        f.render_widget(
-            Paragraph::new(Span::styled(note, Style::default().fg(MUTED)))
-                .block(Block::default().borders(Borders::BOTTOM)),
-            area,
-        );
-    }
-
-    fn render_presets(&self, f: &mut Frame, area: Rect, w: &Wizard) {
-        let items = PRESETS
-            .iter()
-            .enumerate()
-            .map(|(i, (_, name, description))| {
-                let selected = i == w.preset;
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        if selected { "[x] " } else { "[ ] " },
-                        Style::default().fg(if selected { ACCENT } else { MUTED }),
-                    ),
-                    Span::styled(
-                        format!("{name:<18}"),
-                        Style::default()
-                            .fg(if selected { ACCENT } else { TEXT })
-                            .add_modifier(if selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
-                    Span::styled(*description, Style::default().fg(MUTED)),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        f.render_widget(
-            List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(
-                        " deployment // preset ",
-                        Style::default().fg(ACCENT),
-                    ))
-                    .border_style(Style::default().fg(MUTED)),
-            ),
-            area,
-        );
-    }
-
-    fn render_confirm_wizard(&self, f: &mut Frame, area: Rect, w: &Wizard) {
-        let id = match w.editing {
-            Some(i) => self.config.projects[i].id.clone(),
-            None => slugify(w.name.value()),
-        };
-        let verify = if w.verify == 0 { "github" } else { "token" };
-        let workdir_display = if w.working_dir.value().trim().is_empty() {
-            "(project root)"
-        } else {
-            w.working_dir.value().trim()
-        };
-        let lines = vec![
-            Line::from(Span::styled(
-                "Review and save",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )),
-            Line::raw(""),
-            field_line("id", &id),
-            field_line("name", w.name.value().trim()),
-            field_line("path", w.path.value().trim()),
-            field_line("source", display_or_dash(w.repository.value().trim())),
-            field_line("branch", w.branch.value().trim()),
-            field_line("workdir", workdir_display),
-            field_line("deploy", PRESETS[w.preset].1),
-            if PRESETS[w.preset].0 == "custom" {
-                field_line("command", w.command.value().trim())
-            } else {
-                field_line("compose", w.compose_file.value().trim())
-            },
-            field_line("verify", verify),
-        ];
-        let para = Paragraph::new(lines)
-            .style(Style::default().fg(TEXT))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(
-                        " confirm // route ",
-                        Style::default().fg(ACCENT),
-                    ))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .wrap(Wrap { trim: true });
-        f.render_widget(para, area);
-    }
-
-    fn render_browser(&self, f: &mut Frame, area: Rect, b: &DirBrowser) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(4), Constraint::Min(3)])
-            .split(area);
-
-        let guidance = match &b.error {
-            Some(error) => Line::from(vec![
-                Span::styled("! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
-                Span::styled(error.clone(), Style::default().fg(BAD)),
-            ]),
-            None => Line::from(Span::styled(
-                "Open a folder with enter, or choose this path with c.",
-                Style::default().fg(MUTED),
-            )),
-        };
-        let header = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled("Path: ", Style::default().fg(MUTED)),
-                Span::styled(
-                    b.cwd.display().to_string(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            guidance,
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    " path // browse ",
-                    Style::default().fg(ACCENT),
-                ))
-                .border_style(Style::default().fg(MUTED)),
-        );
-        f.render_widget(header, chunks[0]);
-
-        let items: Vec<ListItem> = b
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let (icon, name) = match e {
-                    DirEntry::Current => ("[.]", "use this folder".to_string()),
-                    DirEntry::Up => ("[..]", "parent directory".to_string()),
-                    DirEntry::Dir(d) => (
-                        "[/]",
-                        d.file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| d.display().to_string()),
-                    ),
-                };
-                let style = if i == b.selected {
-                    Style::default()
-                        .fg(Color::White)
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(TEXT)
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{icon} "), style),
-                    Span::styled(name, style),
-                ]))
-            })
-            .collect();
-        let list = List::new(items).highlight_symbol("> ");
-        let mut state = ListState::default();
-        state.select(Some(b.selected));
-        f.render_stateful_widget(list, chunks[1], &mut state);
-    }
-
-    fn render_server_settings(&self, f: &mut Frame, s: &ServerSettings) {
-        let area = f.area().inner(Margin {
-            horizontal: 1,
-            vertical: 1,
-        });
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(4),
-                Constraint::Min(10),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .split(area);
-
-        let header = Paragraph::new(vec![
-            Line::from(Span::styled(
-                "SERVER SETTINGS",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "Configure web dashboard, listener ports, and public webhook domain",
-                Style::default().fg(MUTED),
-            )),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    " network // ports & domain ",
-                    Style::default().fg(MUTED),
-                ))
-                .border_style(Style::default().fg(MUTED)),
-        );
-        f.render_widget(header, chunks[0]);
-
-        let marker = |idx: usize| -> Span<'static> {
-            if s.focused == idx {
-                Span::styled("> ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-            } else {
-                Span::raw("  ")
-            }
-        };
-        let label_style = |idx: usize| -> Style {
-            if s.focused == idx {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(WARN)
-            }
-        };
-
-        let mut lines: Vec<Line<'static>> = Vec::new();
-
-        // Field 0: Web UI enabled
-        lines.push(Line::from(vec![
-            marker(0),
-            Span::styled(format!("{:<20}", "Web UI enabled"), label_style(0)),
-            if s.web_enabled {
-                Span::styled(
-                    "[x] enabled",
-                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled("[ ] disabled", Style::default().fg(MUTED))
-            },
-        ]));
-        lines.push(Line::from(Span::styled(
-            "  press Space or Enter to toggle browser dashboard",
-            Style::default().fg(MUTED),
-        )));
-        lines.push(Line::raw(""));
-
-        // Field 1: Web UI port / addr
-        let mut f1 = vec![
-            marker(1),
-            Span::styled(format!("{:<20}", "Web UI port / addr"), label_style(1)),
-        ];
-        if s.focused == 1 {
-            f1.extend(input_line(s.web_addr.value(), s.web_addr.cursor).spans);
-        } else {
-            f1.push(Span::styled(
-                s.web_addr.value().to_string(),
-                Style::default().fg(TEXT),
-            ));
-        }
-        lines.push(Line::from(f1));
-        lines.push(Line::from(Span::styled(
-            "  enter port (e.g. 9001) or host:port (e.g. 127.0.0.1:9001)",
-            Style::default().fg(MUTED),
-        )));
-        lines.push(Line::raw(""));
-
-        // Field 2: Webhook listen port / addr
-        let mut f2 = vec![
-            marker(2),
-            Span::styled(format!("{:<20}", "Webhook port / addr"), label_style(2)),
-        ];
-        if s.focused == 2 {
-            f2.extend(input_line(s.listen_addr.value(), s.listen_addr.cursor).spans);
-        } else {
-            f2.push(Span::styled(
-                s.listen_addr.value().to_string(),
-                Style::default().fg(TEXT),
-            ));
-        }
-        lines.push(Line::from(f2));
-        lines.push(Line::from(Span::styled(
-            "  enter port (e.g. 9000) or host:port (e.g. 0.0.0.0:9000)",
-            Style::default().fg(MUTED),
-        )));
-        lines.push(Line::raw(""));
-
-        // Field 3: Public domain
-        let mut f3 = vec![
-            marker(3),
-            Span::styled(format!("{:<20}", "Public domain"), label_style(3)),
-        ];
-        if s.focused == 3 {
-            f3.extend(input_line(s.domain.value(), s.domain.cursor).spans);
-        } else if s.domain.value().trim().is_empty() {
-            f3.push(Span::styled("(not set)", Style::default().fg(MUTED)));
-        } else {
-            f3.push(Span::styled(
-                s.domain.value().to_string(),
-                Style::default().fg(TEXT),
-            ));
-        }
-        lines.push(Line::from(f3));
-        lines.push(match config::validate_domain(s.domain.value()) {
-            Ok(Some(d)) => {
-                let base = config::domain_base_url(&d).unwrap_or_else(|| format!("https://{d}"));
-                Line::from(vec![
-                    Span::styled("  example URL: ", Style::default().fg(MUTED)),
-                    Span::styled(format!("{base}/hooks/<id>"), Style::default().fg(GOOD)),
-                ])
-            }
-            Ok(None) => Line::from(Span::styled(
-                "  blank clears domain; e.g. hooks.example.com -> https://hooks.example.com/hooks/<id>",
-                Style::default().fg(MUTED),
-            )),
-            Err(err) => Line::from(vec![
-                Span::styled("  ! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{err:#}"), Style::default().fg(BAD)),
-            ]),
-        });
-        lines.push(Line::raw(""));
-
-        // Field 4: Save changes button
-        lines.push(Line::from(vec![
-            marker(4),
-            Span::styled(
-                "[ Save changes ]",
-                if s.focused == 4 {
-                    Style::default()
-                        .fg(Color::White)
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
-                },
-            ),
-        ]));
-
-        let body = Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(" settings ", Style::default().fg(ACCENT)))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .wrap(Wrap { trim: false });
-        f.render_widget(body, chunks[1]);
-
-        if let Some(error) = &s.error {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
-                    Span::styled(error.as_str(), Style::default().fg(BAD)),
-                ])),
-                chunks[2],
-            );
-        }
-
-        let hints = match s.focused {
-            0 => key_hints(&[
-                ("up/down/tab", "move"),
-                ("space/enter", "toggle"),
-                ("esc", "cancel"),
-            ]),
-            4 => key_hints(&[
-                ("up/down/tab", "move"),
-                ("enter", "save"),
-                ("esc", "cancel"),
-            ]),
-            _ => key_hints(&[
-                ("up/down/tab", "move"),
-                ("enter", "next"),
-                ("esc", "cancel"),
-            ]),
-        };
-        f.render_widget(Paragraph::new(hints), chunks[3]);
-    }
-
-    fn render_confirm(&self, f: &mut Frame, index: usize) {
-        let area = centered_rect(60, 25, f.area());
-        f.render_widget(Clear, area);
-        let name = self
-            .config
-            .projects
-            .get(index)
-            .map(|p| p.name.as_str())
-            .unwrap_or("");
-        let para = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled("! ", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
-                Span::styled("Remove route ", Style::default().fg(TEXT)),
-                Span::styled(
-                    name.to_string(),
-                    Style::default().fg(BAD).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("?", Style::default().fg(TEXT)),
-            ]),
-            Line::raw(""),
-            Line::from(vec![
-                Span::styled("[y]", Style::default().fg(BAD).add_modifier(Modifier::BOLD)),
-                Span::styled(" remove    ", Style::default().fg(MUTED)),
-                Span::styled(
-                    "[n]",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" keep", Style::default().fg(MUTED)),
-            ]),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(
-                    " destructive action ",
-                    Style::default().fg(BAD),
-                ))
-                .border_style(Style::default().fg(BAD)),
-        );
-        f.render_widget(para, area);
-    }
-
-    fn render_confirm_clear_cache(&self, f: &mut Frame, all_images: bool) {
-        let area = centered_rect(76, 48, f.area());
-        f.render_widget(Clear, area);
-        let mut lines = vec![
-            Line::from(Span::styled(
-                "Prune Docker build cache, stopped containers, unused images/networks, and old run logs.",
-                Style::default().fg(TEXT),
-            )),
-            Line::from(Span::styled(
-                "Running containers and Docker volumes are never touched.",
-                Style::default().fg(MUTED),
-            )),
-            Line::raw(""),
-        ];
-        for fs_space in disk::monitored_filesystems() {
-            lines.push(field_line(
-                "free space",
-                &format!(
-                    "{} free of {} ({})",
-                    disk::human_bytes(fs_space.available_bytes),
-                    disk::human_bytes(fs_space.total_bytes),
-                    fs_space.path.display()
-                ),
-            ));
-        }
-        lines.push(Line::raw(""));
-        let check = if all_images { "[x]" } else { "[ ]" };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{check} "),
-                Style::default()
-                    .fg(if all_images { WARN } else { MUTED })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "Also remove all unused tagged Docker images (--all)",
-                Style::default().fg(TEXT),
-            ),
-        ]));
-        lines.push(Line::raw(""));
-        lines.push(key_hints(&[
-            ("enter/y", "clear now"),
-            ("d", "dry run"),
-            ("a/space", "toggle --all"),
-            ("esc/n", "cancel"),
-        ]));
-
-        let para = Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(
-                        " disk & cache cleanup ",
-                        Style::default().fg(ACCENT),
-                    ))
-                    .border_style(Style::default().fg(ACCENT)),
-            )
-            .wrap(Wrap { trim: true });
-        f.render_widget(para, area);
-    }
-
-    fn render_key(&self, f: &mut Frame, index: usize) {
-        let p = &self.config.projects[index];
-        let webhook = webhook_url(&self.config, &p.id);
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("Project ", Style::default().fg(MUTED)),
-                Span::styled(
-                    p.name.clone(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::raw(""),
-            field_line("webhook", &webhook),
-            field_line_hl("deploy key", &p.secret),
-            field_line("verify", &p.verify_mode),
-            Line::raw(""),
-            Line::from(Span::styled(
-                "GitHub: Settings / Webhooks / Add webhook",
-                Style::default().fg(MUTED),
-            )),
-            Line::from(Span::styled(
-                "  Payload URL = webhook above | Secret = deploy key above (application/json)",
-                Style::default().fg(MUTED),
-            )),
-        ];
-        if self.config.domain.is_none() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "tip: configure a public domain from the main menu to use HTTPS URLs",
-                Style::default().fg(MUTED),
-            )));
-        }
-        let area = centered_rect(82, 58, f.area());
-        f.render_widget(Clear, area);
-        let para = Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(
-                        " credential // webhook & deploy key ",
-                        Style::default().fg(WARN),
-                    ))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .wrap(Wrap { trim: true });
-        f.render_widget(para, area);
-
-        let footer = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(0), Constraint::Length(1)])
-            .split(f.area());
-        f.render_widget(
-            Paragraph::new(key_hints(&[("r", "rotate secret"), ("esc", "back")])),
-            footer[1],
-        );
-    }
-
-    fn render_log(&self, f: &mut Frame, text: &str, scroll: u16) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(1)])
-            .split(f.area());
-
-        let para = Paragraph::new(text)
-            .style(Style::default().fg(TEXT))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Span::styled(
-                        " output // latest run ",
-                        Style::default().fg(ACCENT),
-                    ))
-                    .border_style(Style::default().fg(MUTED)),
-            )
-            .scroll((scroll, 0));
-        f.render_widget(para, chunks[0]);
-
-        f.render_widget(
-            Paragraph::new(key_hints(&[("j/k", "scroll"), ("q/esc", "back")])),
-            chunks[1],
-        );
-    }
 }
 
 // ----- free helpers ------------------------------------------------------
+
+/// The part of a run's log the TUI shows.
+fn read_log(run_id: &str) -> String {
+    util::strip_ansi(&state::read_run_log_tail(run_id, LOG_TAIL_BYTES))
+}
+
+/// An open temporary file with no name on disk, so nothing is left behind.
+fn scratch_file() -> io::Result<fs::File> {
+    let path = std::env::temp_dir().join(format!("webhookr-{}.err", util::new_run_id()));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    fs::remove_file(&path)?;
+    Ok(file)
+}
 
 /// Convert a display name into a URL-friendly slug.
 fn slugify(input: &str) -> String {
@@ -2633,114 +1583,6 @@ fn slugify(input: &str) -> String {
         "project".to_string()
     } else {
         out
-    }
-}
-
-/// A `label:  value` line with a dim label (aligned to a fixed width).
-fn field_line(label: &str, value: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<10}"), Style::default().fg(WARN)),
-        Span::styled("  ", Style::default()),
-        Span::styled(value.to_string(), Style::default().fg(TEXT)),
-    ])
-}
-
-/// Like [`field_line`] but with the value highlighted in the accent color.
-fn field_line_hl(label: &str, value: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<10}"), Style::default().fg(WARN)),
-        Span::raw("  "),
-        Span::styled(
-            value.to_string(),
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-        ),
-    ])
-}
-
-fn status_color(s: &str) -> Color {
-    if s.starts_with("[ok]") {
-        GOOD
-    } else if s.starts_with("[!!]") {
-        BAD
-    } else if s.starts_with("[>>]") {
-        WARN
-    } else {
-        MUTED
-    }
-}
-
-/// Render a value with an ASCII cursor marker at char index `cursor`.
-fn input_line(value: &str, cursor: usize) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut i = 0;
-    for ch in value.chars() {
-        if i == cursor {
-            spans.push(Span::styled(
-                "|",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ));
-        }
-        spans.push(Span::raw(ch.to_string()));
-        i += 1;
-    }
-    if i == cursor || spans.is_empty() {
-        spans.push(Span::styled(
-            "|",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    }
-    Line::from(spans)
-}
-
-/// Progress breadcrumb across the top of the wizard.
-fn step_progress(w: &Wizard) -> Line<'static> {
-    let steps = [
-        "Name", "Path", "Source", "Branch", "Workdir", "Deploy", "Verify", "Triggers", "Confirm",
-    ];
-    let cur = match w.step {
-        Step::Name => 0,
-        Step::Path => 1,
-        Step::Repository => 2,
-        Step::Branch => 3,
-        Step::WorkDir => 4,
-        Step::Preset | Step::Deploy | Step::Profiles => 5,
-        Step::Verify => 6,
-        Step::Triggers => 7,
-        Step::Confirm => 8,
-    };
-    progress_line(&steps, cur)
-}
-
-fn wizard_hints(w: &Wizard) -> Line<'static> {
-    if w.browser.is_some() {
-        key_hints(&[
-            ("j/k", "move"),
-            ("enter", "open"),
-            ("c", "choose"),
-            ("h", "up"),
-            ("/", "root"),
-            ("~", "home"),
-            ("esc", "back"),
-        ])
-    } else {
-        match w.step {
-            Step::Name => key_hints(&[("enter", "next"), ("esc", "cancel")]),
-            Step::Path | Step::WorkDir => {
-                key_hints(&[("tab", "browse"), ("enter", "next"), ("esc", "back")])
-            }
-            Step::Repository | Step::Branch | Step::Deploy | Step::Profiles => {
-                key_hints(&[("enter", "next"), ("esc", "back")])
-            }
-            Step::Preset => key_hints(&[("j/k", "choose"), ("enter", "next"), ("esc", "back")]),
-            Step::Verify => key_hints(&[("j/k", "toggle"), ("enter", "next"), ("esc", "back")]),
-            Step::Triggers => key_hints(&[
-                ("1/2", "toggle"),
-                ("tab", "edit branches"),
-                ("enter", "next"),
-                ("esc", "back"),
-            ]),
-            Step::Confirm => key_hints(&[("enter", "save"), ("esc", "back")]),
-        }
     }
 }
 
@@ -2791,31 +1633,6 @@ fn compute_workdir_value(project_path: &str, chosen: &Path) -> String {
     chosen.to_string_lossy().into_owned()
 }
 
-fn progress_line(names: &[&str], active: usize) -> Line<'static> {
-    let mut spans = Vec::new();
-    for (index, name) in names.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(" > ", Style::default().fg(MUTED)));
-        }
-        let (mark, color) = if index < active {
-            ("x", GOOD)
-        } else if index == active {
-            (">", ACCENT)
-        } else {
-            (" ", MUTED)
-        };
-        spans.push(Span::styled(
-            format!("[{mark}] {name}"),
-            Style::default().fg(color).add_modifier(if index == active {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-        ));
-    }
-    Line::from(spans)
-}
-
 fn edit_input(key: KeyCode, input: &mut Input) {
     match key {
         KeyCode::Char(c) => input.insert(c),
@@ -2845,73 +1662,219 @@ fn preset_index(value: &str) -> usize {
         .unwrap_or(3)
 }
 
-fn display_or_dash(value: &str) -> &str {
-    if value.trim().is_empty() {
-        "-"
-    } else {
-        value
-    }
-}
-
-/// Consistent footer hints with colored key names and quiet descriptions.
-fn key_hints(hints: &[(&str, &str)]) -> Line<'static> {
-    let mut spans = Vec::new();
-    for (i, (key, action)) in hints.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled("   ", Style::default()));
-        }
-        spans.push(Span::styled(
-            format!("[{key}]"),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            format!(" {action}"),
-            Style::default().fg(MUTED),
-        ));
-    }
-    Line::from(spans)
-}
-
-/// A popup rectangle centered within `r`, sized by percentages of `r`.
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::path::Path;
     use std::process::Command;
 
+    use crossterm::event::KeyCode;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
     use super::{
-        apply_git_autodetect, compute_workdir_value, App, Input, ServerSettings, Wizard, MENU,
+        apply_git_autodetect, compute_workdir_value, App, Ask, Input, LogSource, LogView, Screen,
+        ServerSettings, Step, Wizard, ACTIONS, REVIEW_SAVE,
     };
-    use crate::config::{self, AppConfig};
+    use crate::state::RunRecord;
+    use crate::config::{self, AppConfig, ProjectConfig};
     use crate::util;
 
-    #[test]
-    fn menu_marks_are_unique_ascii() {
-        let mut marks = HashSet::new();
-        for (mark, _, _) in MENU {
-            assert!(mark.is_ascii(), "menu mark must be ASCII: {mark}");
-            assert!(marks.insert(mark), "duplicate menu mark: {mark}");
+    /// An app with one project, one successful run, and no files behind it.
+    fn app_with_project() -> App {
+        let mut project = ProjectConfig::new(
+            "site".into(),
+            "Site".into(),
+            "/srv/site".into(),
+            "main".into(),
+            "./deploy.sh".into(),
+            "test-secret".into(),
+            "github".into(),
+        );
+        project.repository = "https://github.com/me/site.git".into();
+        let mut app = App::new(AppConfig {
+            projects: vec![project],
+            ..Default::default()
+        });
+        app.runs.insert(
+            "site".into(),
+            vec![RunRecord {
+                id: "run-1".into(),
+                project_id: "site".into(),
+                started_at: util::now_iso(),
+                finished_at: None,
+                status: "success".into(),
+                duration_ms: 1200,
+                message: "deployed".into(),
+                commit: Some("abcdef0123456789".into()),
+                author: None,
+                triggered_by: None,
+                telegram: None,
+                rollback_to: None,
+                branch: None,
+            }],
+        );
+        app
+    }
+
+    /// The screen as text, one line per row.
+    fn draw(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        for key in keys {
+            assert!(!app.on_key(*key).unwrap(), "{key:?} quit the app");
         }
+    }
+
+    #[test]
+    fn action_keys_are_unique() {
+        let keys: HashSet<char> = ACTIONS.iter().map(|(key, _, _)| *key).collect();
+        assert_eq!(keys.len(), ACTIONS.len());
+        // The action list navigates with j/k, so neither can be an action.
+        assert!(!keys.contains(&'j') && !keys.contains(&'k'));
+    }
+
+    #[test]
+    fn home_shows_the_selected_project_at_80_columns() {
+        let mut app = app_with_project();
+        let screen = draw(&mut app, 80, 24);
+        for text in ["Site", "deployed", "/srv/site", "u deploy", "q quit"] {
+            assert!(screen.contains(text), "missing {text:?}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn every_screen_draws_in_a_tiny_terminal() {
+        let screens: [fn(&mut App); 9] = [
+            |_| {},
+            |app| app.screen = Screen::Actions { selected: 11 },
+            |app| app.screen = Screen::Confirm { ask: Ask::Rollback, index: 0 },
+            |app| app.screen = Screen::ConfirmClearCache { all_images: true },
+            |app| app.screen = Screen::Key { index: 0 },
+            |app| app.screen = Screen::Wizard(Wizard::new_add()),
+            |app| app.screen = Screen::Wizard(Wizard::new_edit(&app.config.projects[0], 0)),
+            |app| app.screen = Screen::ServerSettings(ServerSettings::new(&app.config, 1)),
+            |app| {
+                let text = "a line longer than the terminal is wide\n".repeat(50);
+                app.screen = Screen::Log(LogView::new("Site".into(), text, LogSource::Fixed));
+            },
+        ];
+        for (width, height) in [(1, 1), (12, 4), (40, 10), (80, 24), (200, 60)] {
+            for open in screens {
+                let mut app = app_with_project();
+                open(&mut app);
+                draw(&mut app, width, height);
+            }
+            draw(&mut App::new(AppConfig::default()), width, height);
+        }
+    }
+
+    #[test]
+    fn deploying_and_removing_ask_first() {
+        let mut app = app_with_project();
+        for (key, ask) in [
+            ('u', Ask::Deploy),
+            ('r', Ask::Redeploy),
+            ('b', Ask::Rollback),
+            ('d', Ask::Remove),
+        ] {
+            press(&mut app, &[KeyCode::Char(key)]);
+            assert!(
+                matches!(app.screen, Screen::Confirm { ask: got, index: 0 } if got == ask),
+                "{key} should ask"
+            );
+            press(&mut app, &[KeyCode::Esc]);
+            assert!(matches!(app.screen, Screen::Home));
+        }
+        // Enter is not enough to remove a project.
+        press(&mut app, &[KeyCode::Char('d'), KeyCode::Enter]);
+        assert!(matches!(app.screen, Screen::Confirm { .. }));
+        assert_eq!(app.config.projects.len(), 1);
+    }
+
+    #[test]
+    fn rollback_needs_a_successful_latest_run() {
+        let mut app = app_with_project();
+        app.runs.get_mut("site").unwrap()[0].status = "failed".into();
+        press(&mut app, &[KeyCode::Char('b')]);
+        assert!(matches!(app.screen, Screen::Home));
+        assert!(app.last_msg.as_deref().unwrap().contains("roll back"));
+    }
+
+    #[test]
+    fn project_keys_without_projects_explain_themselves() {
+        let mut app = App::new(AppConfig::default());
+        press(&mut app, &[KeyCode::Char('u')]);
+        assert!(matches!(app.screen, Screen::Home));
+        assert!(app.last_msg.as_deref().unwrap().contains("add one"));
+        press(&mut app, &[KeyCode::Enter, KeyCode::Enter]);
+        assert!(matches!(app.screen, Screen::Wizard(_)), "starts on Add project");
+    }
+
+    #[test]
+    fn editing_opens_one_field_and_returns_to_the_review() {
+        let mut app = app_with_project();
+        let wizard = |app: &App| match &app.screen {
+            Screen::Wizard(w) => (w.step == Step::Confirm, w.review, w.branch.value().to_string()),
+            _ => panic!("the wizard closed"),
+        };
+        press(&mut app, &[KeyCode::Char('e')]);
+        assert_eq!(wizard(&app), (true, 0, "main".into()));
+
+        // Down to Branch, open it, type, and Enter comes straight back.
+        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        assert!(!wizard(&app).0);
+        press(&mut app, &[KeyCode::Char('2'), KeyCode::Enter]);
+        assert_eq!(wizard(&app), (true, 3, "main2".into()));
+
+        // The deploy row spans several steps; Enter walks through all of them.
+        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter]);
+        assert!(!wizard(&app).0, "still on the command step");
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(wizard(&app).0);
+
+        // Esc from the name field also returns to the review, not home.
+        for _ in 0..5 {
+            press(&mut app, &[KeyCode::Up]);
+        }
+        press(&mut app, &[KeyCode::Enter, KeyCode::Esc]);
+        assert_eq!(wizard(&app).1, 0);
+        press(&mut app, &[KeyCode::Up]);
+        assert_eq!(wizard(&app).1, REVIEW_SAVE);
+        press(&mut app, &[KeyCode::Esc]);
+        assert!(matches!(app.screen, Screen::Home));
+        assert_eq!(app.config.projects[0].branch, "main", "Esc discards");
+    }
+
+    #[test]
+    fn log_follows_until_scrolled_and_resumes_at_the_end() {
+        let mut app = app_with_project();
+        let mut view = LogView::new("Site".into(), "line\n".repeat(100), LogSource::Fixed);
+        view.follow = true;
+        app.screen = Screen::Log(view);
+        let state = |app: &App| match &app.screen {
+            Screen::Log(v) => (v.scroll, v.max_scroll, v.follow),
+            _ => panic!("the log closed"),
+        };
+        draw(&mut app, 80, 24);
+        let (scroll, max, follow) = state(&app);
+        assert!(max > 0 && scroll == max && follow);
+        press(&mut app, &[KeyCode::Up]);
+        draw(&mut app, 80, 24);
+        assert_eq!(state(&app), (max - 1, max, false));
+        press(&mut app, &[KeyCode::End]);
+        assert_eq!(state(&app), (max, max, true));
+        press(&mut app, &[KeyCode::Char('g')]);
+        assert_eq!(state(&app), (0, max, false));
     }
 
     #[test]
@@ -3031,28 +1994,26 @@ mod tests {
 
     #[test]
     fn clear_cache_confirm_screen_toggles_all_images_and_cancels() {
-        use crossterm::event::KeyCode;
-
         let mut app = App::new(AppConfig::default());
         assert!(!app.on_key(KeyCode::Char('c')).unwrap());
         assert!(matches!(
             app.screen,
-            super::Screen::ConfirmClearCache { all_images: false }
+            Screen::ConfirmClearCache { all_images: false }
         ));
 
         assert!(!app.on_key(KeyCode::Char('a')).unwrap());
         assert!(matches!(
             app.screen,
-            super::Screen::ConfirmClearCache { all_images: true }
+            Screen::ConfirmClearCache { all_images: true }
         ));
 
         assert!(!app.on_key(KeyCode::Char(' ')).unwrap());
         assert!(matches!(
             app.screen,
-            super::Screen::ConfirmClearCache { all_images: false }
+            Screen::ConfirmClearCache { all_images: false }
         ));
 
         assert!(!app.on_key(KeyCode::Esc).unwrap());
-        assert!(matches!(app.screen, super::Screen::Menu));
+        assert!(matches!(app.screen, Screen::Home));
     }
 }

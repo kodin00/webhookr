@@ -23,6 +23,25 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// How long ago an RFC3339 timestamp was, in the coarse form both UIs scan by:
+/// `just now`, `5m ago`, `3h ago`, `2d ago`. A timestamp that does not parse
+/// (a hand-edited history file) passes through untouched.
+pub fn ago(iso: &str) -> String {
+    let Ok(then) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return iso.to_string();
+    };
+    let minutes = Utc::now()
+        .signed_duration_since(then.to_utc())
+        .num_minutes()
+        .max(0);
+    match minutes {
+        0 => "just now".to_string(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
 /// Generate a fresh webhook secret (32 hex chars, ~128 bits of entropy).
 pub fn generate_secret() -> String {
     Uuid::new_v4().simple().to_string()

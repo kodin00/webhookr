@@ -235,6 +235,16 @@ pub fn latest_run(project_id: &str) -> Option<RunRecord> {
     load_runs().into_iter().find(|r| r.project_id == project_id)
 }
 
+/// The newest run of every project, keyed by project id.
+pub fn latest_by_project() -> HashMap<String, RunRecord> {
+    let mut latest = HashMap::new();
+    // `load_runs` is newest-first, so the first entry seen per project wins.
+    for run in load_runs() {
+        latest.entry(run.project_id.clone()).or_insert(run);
+    }
+    latest
+}
+
 /// Read a run's log file into a string (empty if missing).
 pub fn read_run_log(run_id: &str) -> String {
     fs::read_to_string(run_log_path(run_id)).unwrap_or_default()
