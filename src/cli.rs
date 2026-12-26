@@ -355,6 +355,23 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Set up this server: OS updates, Docker, Cloudflare Tunnel, image registry
+    Init(crate::setup::InitArgs),
+    /// Manage the Cloudflare Tunnel connection and dynamic DNS
+    Cloudflare {
+        #[command(subcommand)]
+        action: crate::cloudflare::CloudflareAction,
+    },
+    /// Manage which subdomain reaches which app through the tunnel
+    Route {
+        #[command(subcommand)]
+        action: crate::cloudflare::RouteAction,
+    },
+    /// Manage the self-hosted Zot image registry
+    Registry {
+        #[command(subcommand)]
+        action: crate::registry::RegistryAction,
+    },
     /// Replace this binary with the latest published build
     Update {
         /// Report what would change without downloading anything
@@ -743,6 +760,10 @@ async fn handle(cmd: Commands) -> Result<()> {
             logs_only,
             dry_run,
         } => cmd_clear_cache(all, build_cache_only, docker_only, logs_only, dry_run).await,
+        Commands::Init(args) => crate::setup::cli(args).await,
+        Commands::Cloudflare { action } => crate::cloudflare::cli(action).await,
+        Commands::Route { action } => crate::cloudflare::route_cli(action).await,
+        Commands::Registry { action } => crate::registry::cli(action).await,
         Commands::Update { check } => cmd_update(check).await,
         Commands::Version { offline } => cmd_version(offline).await,
     }

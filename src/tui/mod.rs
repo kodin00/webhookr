@@ -1334,6 +1334,10 @@ impl App {
                         .as_ref()
                         .map(|existing| existing.infisical.clone())
                         .unwrap_or_default();
+                    let image_triggers = stored
+                        .as_ref()
+                        .map(|existing| existing.image_triggers.clone())
+                        .unwrap_or_default();
                     let working_dir = w.working_dir.value().trim().to_string();
                     let project_id = id.clone();
                     let project = ProjectConfig {
@@ -1373,6 +1377,7 @@ impl App {
                         compose_project,
                         branches,
                         infisical,
+                        image_triggers,
                     };
                     match project.validate() {
                         Ok(()) => {

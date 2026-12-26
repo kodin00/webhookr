@@ -415,6 +415,10 @@ pub struct ProjectConfig {
     /// values resolve against `path`.
     #[serde(default)]
     pub working_dir: String,
+    /// Images in the self-hosted registry whose push deploys this project,
+    /// as `repo` (any tag) or `repo:tag`. Such a deploy skips the git pull.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_triggers: Vec<String>,
 }
 
 /// An extra branch a project deploys from the same checkout, with its own
@@ -530,6 +534,7 @@ impl ProjectConfig {
             branches: Vec::new(),
             infisical: InfisicalSource::default(),
             working_dir: String::new(),
+            image_triggers: Vec::new(),
         }
     }
 
@@ -966,6 +971,10 @@ pub struct WebConfig {
     /// behind an authenticating proxy, never a substitute for one.
     #[serde(default)]
     pub require_access_header: bool,
+    /// bcrypt hash of the admin password. Empty: no login, as before; the UI
+    /// then must not be given a tunnel route.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_hash: String,
 }
 
 fn default_web_addr() -> String {
@@ -979,6 +988,7 @@ impl Default for WebConfig {
             listen_addr: default_web_addr(),
             hostname: None,
             require_access_header: false,
+            password_hash: String::new(),
         }
     }
 }
@@ -1217,6 +1227,68 @@ pub struct AppConfig {
     /// references one by id via [`ProjectConfig::infisical`].
     #[serde(default)]
     pub infisical_connections: Vec<InfisicalConnection>,
+    /// The Cloudflare zone and tunnel this server is connected to. Named apart
+    /// from the `cloudflare` key older versions wrote, which is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_tunnel: Option<TunnelConfig>,
+    /// Self-hosted image registry, when installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryConfig>,
+}
+
+/// The connected Cloudflare zone and tunnel. Tokens are in [`crate::vault`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TunnelConfig {
+    pub account_id: String,
+    pub zone_id: String,
+    pub zone_name: String,
+    pub tunnel_id: String,
+    pub tunnel_name: String,
+    /// Subdomains served through the tunnel.
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    /// DNS-only records pointing straight at this server.
+    #[serde(default)]
+    pub direct_records: Vec<DirectRecord>,
+}
+
+/// One subdomain served through the tunnel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Route {
+    /// e.g. `app.example.com`.
+    pub hostname: String,
+    /// Where cloudflared sends it, e.g. `http://localhost:3000`.
+    pub service: String,
+    /// Project this route belongs to, for display. Empty: none.
+    #[serde(default)]
+    pub project_id: String,
+}
+
+/// One DNS-only A record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DirectRecord {
+    pub hostname: String,
+    /// Keep the record on the current public IP.
+    #[serde(default)]
+    pub dynamic: bool,
+}
+
+/// The installed Zot registry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RegistryConfig {
+    pub hostname: String,
+    pub port: u16,
+    #[serde(default)]
+    pub acme_email: String,
+    #[serde(default)]
+    pub dynamic_dns: bool,
+}
+
+impl RegistryConfig {
+    /// `host:port`, as used in image names.
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.hostname, self.port)
+    }
 }
 
 impl Default for AppConfig {
@@ -1230,6 +1302,8 @@ impl Default for AppConfig {
             telegram: TelegramConfig::default(),
             github_keys: Vec::new(),
             infisical_connections: Vec::new(),
+            cloudflare_tunnel: None,
+            registry: None,
         }
     }
 }
@@ -1900,6 +1974,7 @@ mod tests {
             branches: Vec::new(),
             infisical: InfisicalSource::default(),
             working_dir: String::new(),
+            image_triggers: Vec::new(),
         };
         project.validate().unwrap();
     }

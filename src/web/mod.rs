@@ -16,6 +16,7 @@ mod assets;
 mod error;
 mod forms;
 mod routes;
+pub mod setup;
 mod views;
 
 use anyhow::{Context, Result};

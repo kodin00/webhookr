@@ -84,6 +84,10 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
         );
     }
 
+    // Detached: neither loop may take the listeners down with it.
+    tokio::spawn(crate::cloudflare::background());
+    tokio::spawn(crate::registry::background());
+
     let app = webhook_router();
 
     // Bind both up front so a port clash fails at startup, where systemd will
@@ -128,6 +132,7 @@ where
         .route("/healthz", get(healthz))
         .route("/webhook/{id}", post(webhook))
         .route("/hooks/{id}", post(webhook))
+        .route("/registry/events", post(crate::registry::events))
 }
 
 /// Keep the host portion of `addr` but swap in `port` (split at the last `:`).
