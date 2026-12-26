@@ -10,9 +10,12 @@
 
 pub mod browse;
 pub mod dashboard;
+pub mod domains;
 pub mod projects;
+pub mod registry;
 pub mod runs;
 pub mod settings;
+pub mod workflow;
 
 use axum::{
     routing::{get, post},
@@ -60,7 +63,22 @@ pub fn pages() -> Router<AppState> {
         .route("/runs/{run_id}", get(runs::detail))
         .route("/runs/{run_id}/raw", get(runs::raw))
         .route("/runs/{run_id}/cancel", post(runs::cancel))
+        // Subdomains served through the Cloudflare Tunnel.
+        .route("/domains", get(domains::index).post(domains::add))
+        .route("/domains/remove", post(domains::remove))
+        .route("/registry", get(registry::index))
+        // Its response shows the new password, once, so it is not a redirect.
+        .route("/registry/rotate", post(registry::rotate))
+        .route(
+            "/projects/{id}/workflow",
+            get(workflow::index).post(workflow::save),
+        )
         .route("/settings", get(settings::index).post(settings::save))
+        .route("/settings/password", post(settings::set_password))
+        .route(
+            "/settings/password/remove",
+            post(settings::remove_password),
+        )
         // POST, like every other state-changing route: the CSRF guard exempts
         // GET, and a prefetched link must never replace the binary or prune
         // Docker caches.
@@ -116,6 +134,8 @@ pub fn fragments() -> Router<AppState> {
         .route("/f/nav", get(dashboard::nav_fragment))
         .route("/f/projects", get(dashboard::projects_fragment))
         .route("/f/cache-usage", get(settings::cache_usage_fragment))
+        .route("/f/tunnel", get(domains::status_fragment))
+        .route("/f/registry", get(registry::status_fragment))
         .route("/f/projects/{id}/secret", get(projects::reveal_secret))
         .route("/f/runs/{run_id}/log", get(runs::log_fragment))
         .route("/f/deploy-fields", get(projects::deploy_fields))

@@ -1,11 +1,13 @@
 //! Server settings.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use axum::{
     extract::{Path, Query},
     http::StatusCode,
-    response::{IntoResponse, Redirect, Response},
-    Form,
+    response::{AppendHeaders, IntoResponse, Redirect, Response},
+    Extension, Form,
 };
 use maud::{html, Markup};
 use serde::Deserialize;
@@ -14,6 +16,7 @@ use crate::cache;
 use crate::config;
 use crate::disk;
 use crate::update;
+use crate::web::auth::{self, Auth, Origin};
 use crate::web::views;
 use crate::web::WebError;
 
@@ -32,15 +35,30 @@ struct SettingsExtras<'a> {
 #[derive(Default, Deserialize)]
 pub struct SettingsQuery {
     pub saved: Option<String>,
+    /// Set by the redirect after the admin password was set or removed.
+    pub password: Option<String>,
 }
 
 pub async fn index(Query(query): Query<SettingsQuery>) -> Result<Markup, WebError> {
     let cfg = config::load_config()?;
-    let extras = SettingsExtras {
-        notice: query
-            .saved
-            .map(|_| "Settings saved. Restart webhookr if you changed a listen address."),
-        ..Default::default()
+    let extras = if query.password.is_some() {
+        SettingsExtras {
+            tab: Some("login"),
+            // Said from what is stored, not from the query.
+            notice: Some(if cfg.web.password_hash.is_empty() {
+                "Password removed. The admin UI has no login now."
+            } else {
+                "Password saved. Every other browser has been signed out."
+            }),
+            ..Default::default()
+        }
+    } else {
+        SettingsExtras {
+            notice: query
+                .saved
+                .map(|_| "Settings saved. Restart webhookr if you changed a listen address."),
+            ..Default::default()
+        }
     };
     Ok(views::page(
         views::Nav::Settings,
@@ -154,6 +172,7 @@ fn settings_body(cfg: &config::AppConfig, extras: SettingsExtras<'_>) -> Markup 
 
         (views::tabs(tab, &[
             ("listeners", "Listeners"),
+            ("login", "Login"),
             ("telegram", "Telegram"),
             ("github", "GitHub"),
             ("infisical", "Infisical"),
@@ -270,6 +289,7 @@ fn settings_body(cfg: &config::AppConfig, extras: SettingsExtras<'_>) -> Markup 
         // HTML parser — see the button inside the Telegram fieldset.
         form id="telegram-test" method="post" action="/settings/telegram-test" {}
 
+        (views::panel(tab, "login", login_card(cfg)))
         (views::panel(tab, "github", html! {
             section class="card" {
                 h2 { "GitHub accounts" }
@@ -343,6 +363,147 @@ fn save_button() -> Markup {
         div class="form-actions" {
             button type="submit" class="button primary" { "Save settings" }
         }
+    }
+}
+
+// ----- admin login --------------------------------------------------------
+
+fn login_card(cfg: &config::AppConfig) -> Markup {
+    let is_set = !cfg.web.password_hash.is_empty();
+    let current = html! {
+        label {
+            span { "Current password" }
+            input type="password" name="current" required autocomplete="current-password";
+        }
+    };
+    html! {
+        section class="card" {
+            h2 { "Admin password" }
+            p class="hint" {
+                @if is_set {
+                    "Every page here asks for this password. Webhooks do not need it. \
+                     If you forget it, run "
+                    code class="mono" { "webhookr web password" }
+                    " on the server."
+                } @else {
+                    "No password is set, so anyone who can open this page can run commands \
+                     on this server. A password is required before the admin UI can get a domain."
+                }
+            }
+            form method="post" action="/settings/password" class="form" {
+                @if is_set { (current) }
+                label {
+                    span { "New password" }
+                    input type="password" name="password" required minlength="12"
+                          autocomplete="new-password";
+                    span class="hint" { "At least 12 characters." }
+                }
+                label {
+                    span { "Repeat it" }
+                    input type="password" name="repeat" required autocomplete="new-password";
+                }
+                div class="form-actions" {
+                    button type="submit" class="button primary" {
+                        @if is_set { "Change password" } @else { "Set password" }
+                    }
+                }
+            }
+        }
+        @if is_set {
+            section class="card" {
+                h2 { "Remove the password" }
+                @if let Some(route) = auth::admin_route(cfg) {
+                    p class="hint" {
+                        span class="mono" { (route.hostname) }
+                        " publishes this admin UI, so it has to keep its password. "
+                        a href="/domains" { "Remove that domain" }
+                        " first."
+                    }
+                } @else {
+                    p class="hint" {
+                        "Only do this when something else in front of the admin UI asks for a login."
+                    }
+                    form method="post" action="/settings/password/remove" class="form"
+                         data-confirm="Remove the password? Anyone who can reach this page can then run commands on this server." {
+                        (current)
+                        div class="form-actions" {
+                            button type="submit" class="button danger" { "Remove password" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `current` is absent from the form while no password is set.
+#[derive(Deserialize)]
+pub struct PasswordForm {
+    #[serde(default)]
+    pub current: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub repeat: String,
+}
+
+/// The settings page on its Login tab, with why the change was refused.
+fn login_refused(message: &str) -> Result<Response, WebError> {
+    let cfg = config::load_config()?;
+    let extras = SettingsExtras {
+        tab: Some("login"),
+        error: Some(message),
+        ..Default::default()
+    };
+    let page = views::page(views::Nav::Settings, "Settings", settings_body(&cfg, extras));
+    Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+}
+
+/// Set or change the admin password. Ends every session, then opens a new one
+/// for the browser that made the change.
+pub async fn set_password(
+    Extension(auth): Extension<Arc<Auth>>,
+    origin: Origin,
+    Form(form): Form<PasswordForm>,
+) -> Result<Response, WebError> {
+    let stored = config::load_config()?.web.password_hash;
+    if form.password != form.repeat {
+        return login_refused("The new passwords do not match.");
+    }
+    if !stored.is_empty() {
+        if let Err(refused) = auth.confirm(&origin, form.current, &stored).await {
+            return login_refused(&format!("Current password: {}", refused.message()));
+        }
+    }
+    let saved = tokio::task::spawn_blocking(move || {
+        auth::set_password(&form.password, Some(&stored))
+    })
+    .await?;
+    match saved {
+        Ok(hash) => Ok((
+            AppendHeaders(auth.signed_in(&origin, &hash)),
+            Redirect::to("/settings?password=1"),
+        )
+            .into_response()),
+        Err(error) => login_refused(&format!("{error:#}")),
+    }
+}
+
+pub async fn remove_password(
+    Extension(auth): Extension<Arc<Auth>>,
+    origin: Origin,
+    Form(form): Form<PasswordForm>,
+) -> Result<Response, WebError> {
+    let stored = config::load_config()?.web.password_hash;
+    if stored.is_empty() {
+        return Ok(Redirect::to("/settings?password=1").into_response());
+    }
+    if let Err(refused) = auth.confirm(&origin, form.current, &stored).await {
+        return login_refused(&format!("Current password: {}", refused.message()));
+    }
+    match auth::clear_password(Some(&stored)) {
+        Ok(()) => Ok(Redirect::to("/settings?password=1").into_response()),
+        Err(error) => login_refused(&format!("{error:#}")),
     }
 }
 

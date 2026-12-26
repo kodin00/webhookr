@@ -18,7 +18,7 @@ use crate::web::forms::{self, row_key, BranchRow, ProjectForm};
 use crate::web::views;
 use crate::web::WebError;
 
-fn load_project(id: &str) -> Result<(config::AppConfig, ProjectConfig), WebError> {
+pub(super) fn load_project(id: &str) -> Result<(config::AppConfig, ProjectConfig), WebError> {
     let cfg = config::load_config()?;
     let project = cfg
         .get(id)
@@ -387,9 +387,11 @@ pub(crate) async fn detail_body(
                     }
                 }
 
-                details {
-                    summary { "Example request" }
-                    pre class="log" { (curl_example(&project, &hook_url)) }
+                p {
+                    a class="button" href={ "/projects/" (project.id) "/workflow" } { "Deploy from GitHub Actions" }
+                    span class="hint" {
+                        "A workflow file that builds the image and then deploys, and a curl example."
+                    }
                 }
 
                 form method="post" action={ "/projects/" (project.id) "/secret/rotate" }
@@ -725,37 +727,6 @@ fn verify_label(mode: &str) -> &'static str {
     match mode {
         "token" => "Shared token (X-Webhookr-Key header)",
         _ => "GitHub signature (X-Hub-Signature-256)",
-    }
-}
-
-fn curl_example(project: &ProjectConfig, url: &str) -> String {
-    match project.verify_mode.as_str() {
-        "token" => {
-            let mut out = format!(
-                "# {}\ncurl -X POST -H 'X-Webhookr-Key: <secret>' \\\n  {url}",
-                if project.branches.is_empty() {
-                    "Deploys the configured branch".to_string()
-                } else {
-                    format!("Primary branch ({})", project.branch)
-                }
-            );
-            for extra in &project.branches {
-                let branch: String =
-                    form_urlencoded::byte_serialize(extra.branch.trim().as_bytes()).collect();
-                out.push_str(&format!(
-                    "\n\n# Branch {}\ncurl -X POST -H 'X-Webhookr-Key: <secret>' \\\n  '{url}?branch={branch}'",
-                    extra.branch.trim()
-                ));
-            }
-            out
-        }
-        _ => format!(
-            "# GitHub sends this automatically once the secret is set.\n\
-             # Settings -> Webhooks -> Add webhook\n\
-             #   Payload URL:  {url}\n\
-             #   Content type: application/json\n\
-             #   Secret:       <secret>"
-        ),
     }
 }
 
@@ -2293,7 +2264,7 @@ mod tests {
             store.set(
                 "site",
                 "API_TOKEN",
-                "registry-token-42",
+                "vendor-token-42",
                 crate::secrets::SecretSource::Infisical,
             )?;
             Ok(())
@@ -2310,11 +2281,11 @@ mod tests {
             "the value must never be rendered: {page}"
         );
         assert!(
-            !page.contains("registry-token-42"),
+            !page.contains("vendor-token-42"),
             "the imported value must never be rendered"
         );
         assert!(
-            !page.contains("registry"),
+            !page.contains("vendor"),
             "not even a masked prefix of a value"
         );
         assert!(

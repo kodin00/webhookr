@@ -30,12 +30,77 @@ pub enum Nav<'a> {
     /// One project's own pages: its entry in the sidebar list is marked.
     Project(&'a str),
     Runs,
+    Domains,
+    Registry,
     Settings,
+}
+
+/// What every page puts in its `<head>`.
+fn head(title: &str) -> Markup {
+    let version = env!("CARGO_PKG_VERSION");
+    html! {
+        head {
+            meta charset="utf-8";
+            meta name="viewport" content="width=device-width, initial-scale=1";
+            title { (title) " - webhookr" }
+            // htmx otherwise injects a <style> block for its request
+            // indicators, which `style-src 'self'` blocks. Turning it off
+            // keeps the CSP strict instead of relaxing it to
+            // 'unsafe-inline'; the indicator styling lives in app.css.
+            meta name="htmx-config" content=r#"{"includeIndicatorStyles":false}"#;
+            link rel="stylesheet" href={ "/static/app.css?v=" (version) };
+            // Not deferred: it applies the saved theme and marks the page
+            // as scripted before first paint, so neither the theme nor
+            // the tabs flash the wrong state.
+            script src={ "/static/boot.js?v=" (version) } {}
+            script src={ "/static/htmx.min.js?v=" (version) } defer {}
+            // Behaviour shared by every page: tabs, dropdowns, confirm
+            // dialogs, copy buttons. Page-specific scripts like log.js
+            // stay on the pages that need them.
+            script src={ "/static/ui.js?v=" (version) } defer {}
+        }
+    }
+}
+
+/// One shared dialog; ui.js fills it for any form or button carrying
+/// `data-confirm`. Without script the form submits directly, exactly as a
+/// plain form would.
+fn confirm_dialog() -> Markup {
+    html! {
+        dialog id="confirm" class="dialog" aria-labelledby="confirm-text" {
+            p id="confirm-text" {}
+            div class="actions" {
+                button type="button" class="button" data-confirm-no { "Go back" }
+                button type="button" class="button danger-solid" data-confirm-yes { "Continue" }
+            }
+        }
+    }
+}
+
+/// A page outside the site shell: sign-in and first-run setup. It reads no
+/// config and names no project, since whoever sees it may not be signed in.
+pub fn bare(title: &str, body: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            (head(title))
+            body class="bare" {
+                main id="main" {
+                    p class="brand" { "webhookr" }
+                    (body)
+                }
+                (confirm_dialog())
+            }
+        }
+    }
 }
 
 /// Wrap page content in the site shell.
 pub fn page(nav: Nav<'_>, title: &str, body: Markup) -> Markup {
     let version = env!("CARGO_PKG_VERSION");
+    // Page chrome, so a config that cannot be read only costs the sign-out
+    // button; the login itself fails closed, see `auth::require_session`.
+    let has_login = crate::config::load_config().is_ok_and(|cfg| !cfg.web.password_hash.is_empty());
     let current = match nav {
         Nav::Project(id) => id,
         _ => "",
@@ -46,26 +111,7 @@ pub fn page(nav: Nav<'_>, title: &str, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " - webhookr" }
-                // htmx otherwise injects a <style> block for its request
-                // indicators, which `style-src 'self'` blocks. Turning it off
-                // keeps the CSP strict instead of relaxing it to
-                // 'unsafe-inline'; the indicator styling lives in app.css.
-                meta name="htmx-config" content=r#"{"includeIndicatorStyles":false}"#;
-                link rel="stylesheet" href={ "/static/app.css?v=" (version) };
-                // Not deferred: it applies the saved theme and marks the page
-                // as scripted before first paint, so neither the theme nor
-                // the tabs flash the wrong state.
-                script src={ "/static/boot.js?v=" (version) } {}
-                script src={ "/static/htmx.min.js?v=" (version) } defer {}
-                // Behaviour shared by every page: tabs, dropdowns, confirm
-                // dialogs, copy buttons. Page-specific scripts like log.js
-                // stay on the pages that need them.
-                script src={ "/static/ui.js?v=" (version) } defer {}
-            }
+            (head(title))
             body {
                 a class="skip-link" href="#main" { "Skip to content" }
                 header class="sidebar" {
@@ -74,14 +120,25 @@ pub fn page(nav: Nav<'_>, title: &str, body: Markup) -> Markup {
                         (link("/", "Dashboard", matches!(nav, Nav::Dashboard)))
                         (link("/projects", "Projects", matches!(nav, Nav::Projects)))
                         (link("/runs", "Runs", matches!(nav, Nav::Runs)))
+                        (link("/domains", "Domains", matches!(nav, Nav::Domains)))
+                        (link("/registry", "Registry", matches!(nav, Nav::Registry)))
                         (link("/settings", "Settings", matches!(nav, Nav::Settings)))
                     }
                     (project_nav(current))
                     div class="sidebar-foot" {
                         button type="button" class="button small ghost" data-theme-toggle { "Theme: auto" }
+                        @if has_login {
+                            form method="post" action="/logout" {
+                                button type="submit" class="button small ghost" { "Sign out" }
+                            }
+                        }
                         p { "webhookr " (version) }
-                        p {
-                            "This page has no login. Keep it behind a reverse proxy with authentication."
+                        @if !has_login {
+                            p {
+                                "This page has no login. "
+                                a href="/settings#login" { "Set a password" }
+                                " or keep it behind a reverse proxy with authentication."
+                            }
                         }
                     }
                 }
@@ -97,16 +154,7 @@ pub fn page(nav: Nav<'_>, title: &str, body: Markup) -> Markup {
                     }
                     (body)
                 }
-                // One shared dialog; ui.js fills it for any form or button
-                // carrying `data-confirm`. Without script the form submits
-                // directly, exactly as a plain form would.
-                dialog id="confirm" class="dialog" aria-labelledby="confirm-text" {
-                    p id="confirm-text" {}
-                    div class="actions" {
-                        button type="button" class="button" data-confirm-no { "Go back" }
-                        button type="button" class="button danger-solid" data-confirm-yes { "Continue" }
-                    }
-                }
+                (confirm_dialog())
             }
         }
     }
