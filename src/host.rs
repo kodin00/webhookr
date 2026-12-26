@@ -236,7 +236,6 @@ pub fn run_privileged(program: &str, args: &[&str], stdin: Option<&[u8]>, log: L
 /// the terminal if it has to. Call it before switching to a full-screen UI.
 /// sudo forgets after a while (15 minutes by default), so a long run should
 /// call this or [`sudo_ready`] now and then to stay authorized.
-#[allow(dead_code)]
 pub fn authorize() -> Result<()> {
     if sudo_ready() {
         return Ok(());

@@ -22,7 +22,8 @@ pub use cli::{cli, route_cli, CloudflareAction, RouteAction};
 pub use ddns::background;
 #[allow(unused_imports)] // for the setup wizards and the web UI
 pub use service::{
-    certificate_warning, exposed_admin_routes, normalize_hostname, normalize_service,
+    certificate_warning, exposed_admin_routes, in_zone, normalize_hostname, normalize_service,
+    service_from_arg,
 };
 
 use crate::config::{self, AppConfig, DirectRecord, Route, TunnelConfig};

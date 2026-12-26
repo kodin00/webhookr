@@ -28,7 +28,7 @@ use super::{
     check_hostname, check_password, check_time, AdminPlan, CloudflarePlan, Event, Outcome, Plan,
     StepId, MIN_PASSWORD_CHARS, WEB_PORT,
 };
-use crate::cloudflare::{self, Zone};
+use crate::cloudflare::{self, Zone, TOKEN_PERMISSIONS, TOKEN_URL};
 use crate::config::{self, AppConfig};
 use crate::host::HostInfo;
 use crate::registry::InstallOptions;
@@ -38,15 +38,6 @@ use crate::tui::render::{
 };
 use crate::tui::{edit_input, Input};
 use crate::{util, vault};
-
-/// Where Cloudflare API tokens are created.
-const TOKEN_URL: &str = "https://dash.cloudflare.com/profile/api-tokens";
-/// What the token must be allowed to do, as the dashboard words it.
-const TOKEN_PERMISSIONS: [&str; 3] = [
-    "Account > Cloudflare Tunnel > Edit",
-    "Zone > DNS > Edit",
-    "Zone > Zone > Read",
-];
 
 /// Progress lines kept for display.
 const LOG_LINES: usize = 1000;

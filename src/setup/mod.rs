@@ -5,7 +5,6 @@ mod engine;
 pub mod tui;
 
 use std::io::{self, IsTerminal};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -249,19 +248,12 @@ impl Plan {
 
 /// `hostname` is a valid name in `zone`, or the zone itself.
 pub fn check_hostname(hostname: &str, zone: &str) -> Result<()> {
-    let label_ok = |label: &str| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    };
-    if hostname.len() > 253 || !hostname.contains('.') || !hostname.split('.').all(label_ok) {
-        bail!("{hostname:?} is not a valid hostname, such as app.{zone}");
+    let hostname = crate::cloudflare::normalize_hostname(hostname)?;
+    // Legal in DNS, but not in a certificate, and all of these need one.
+    if hostname.contains('_') {
+        bail!("{hostname} contains an underscore, which a public address cannot have");
     }
-    if hostname != zone && !hostname.ends_with(&format!(".{zone}")) {
+    if !crate::cloudflare::in_zone(&hostname, zone) {
         bail!("{hostname} is not in {zone}");
     }
     Ok(())
@@ -279,19 +271,7 @@ pub fn check_password(password: &str) -> Result<()> {
 
 /// 24-hour `HH:MM`.
 pub fn check_time(time: &str) -> Result<()> {
-    let valid = time.len() == 5
-        && time.split_once(':').is_some_and(|(hours, minutes)| {
-            let below = |text: &str, limit: u8| {
-                text.len() == 2
-                    && text.bytes().all(|b| b.is_ascii_digit())
-                    && text.parse::<u8>().is_ok_and(|n| n < limit)
-            };
-            below(hours, 24) && below(minutes, 60)
-        });
-    if !valid {
-        bail!("{time:?} is not a time such as 04:00");
-    }
-    Ok(())
+    host::validate_reboot_time(time)
 }
 
 fn check_registry_port(port: u16, config: &AppConfig) -> Result<()> {
@@ -458,34 +438,14 @@ fn elevate() -> Result<Option<SudoSession>> {
     if unsafe { libc::geteuid() } == 0 {
         return Ok(None);
     }
-    // `true` rather than `sudo -v`, which can ask for a password even where
-    // the sudoers entry says none is needed.
-    let quiet = || {
-        Command::new("sudo")
-            .args(["-n", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    };
-    if !quiet() {
+    if !host::sudo_ready() {
         println!("Setup installs packages and restarts services, so it needs sudo.");
-        let status = Command::new("sudo")
-            .arg("true")
-            .status()
-            .context("sudo is not installed; run `webhookr init` as root")?;
-        if !status.success() {
-            bail!("setup needs administrator rights; run it as root or as a user with sudo");
-        }
-        if !quiet() {
-            bail!("sudo asks for a password every time here; run `webhookr init` as root");
-        }
+        host::authorize()?;
     }
     let (stop, stopped) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         while stopped.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout) {
-            quiet();
+            host::sudo_ready();
         }
     });
     Ok(Some(SudoSession { _stop: stop }))

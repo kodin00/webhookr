@@ -175,9 +175,9 @@ fn every_page_fits_80_by_24() {
         &mut w,
         &[
             "Step 2 of 6",
-            "Cloudflare Tunnel > Edit",
-            "Zone > DNS > Edit",
-            "Zone > Zone > Read",
+            "Cloudflare Tunnel: Edit",
+            "Zone > DNS: Edit",
+            "Zone > Zone: Read",
             TOKEN_URL,
             "blank to skip",
             "API token",
