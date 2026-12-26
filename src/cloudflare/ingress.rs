@@ -3,7 +3,7 @@
 //! Cloudflare replaces the whole configuration on every write, and rules are
 //! matched top to bottom, so both content and order have to survive.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 
 fn rules(config: &Value) -> Vec<Value> {
@@ -55,10 +55,11 @@ pub fn set(
         Some(at) => {
             let existing = text(&rules[at], "service");
             if existing != service && !ours && !force {
-                bail!(
+                return Err(super::Taken(format!(
                     "{hostname} is already routed to {existing} by a rule webhookr did not create. \
-                     Remove it in the Cloudflare dashboard, or replace it (--force on the command line)"
-                );
+                     Use another hostname, or remove that rule in the Cloudflare dashboard first"
+                ))
+                .into());
             }
             rules.remove(at)
         }

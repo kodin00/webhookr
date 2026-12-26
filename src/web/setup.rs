@@ -230,7 +230,7 @@ impl Draft {
     }
 
     fn check_system(&self) -> Result<()> {
-        if self.auto_updates && self.reboot && !is_clock_time(&self.reboot_at) {
+        if self.auto_updates && self.reboot && setup::check_time(&self.reboot_at).is_err() {
             bail!("enter the reboot time as HH:MM, for example 04:00");
         }
         Ok(())
@@ -326,16 +326,6 @@ impl Draft {
             .cloned()
             .collect()
     }
-}
-
-fn is_clock_time(text: &str) -> bool {
-    let two_digits = |part: &str, below: u8| {
-        part.len() == 2
-            && part.bytes().all(|b| b.is_ascii_digit())
-            && part.parse::<u8>().is_ok_and(|n| n < below)
-    };
-    text.split_once(':')
-        .is_some_and(|(h, m)| two_digits(h, 24) && two_digits(m, 60))
 }
 
 impl Wizard {
@@ -468,7 +458,6 @@ impl Gate {
 /// Serve the wizard on `127.0.0.1:port` until setup finishes or the operator
 /// quits. Prints the one-time code and an `ssh -L` hint. With `dry_run`, the
 /// plan is shown but never executed.
-#[allow(dead_code)] // called by `setup::cli`, which is still a stub here
 pub async fn serve(port: u16, dry_run: bool) -> Result<()> {
     // Bound first: a printed code for a port that is taken helps nobody.
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -1107,7 +1096,7 @@ fn token_form() -> Markup {
         ol class="howto" {
             li {
                 "Open "
-                a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer" {
+                a href=(cloudflare::TOKEN_URL) target="_blank" rel="noreferrer" {
                     "API Tokens in the Cloudflare dashboard"
                 }
                 " and create a custom token."
@@ -1115,9 +1104,9 @@ fn token_form() -> Markup {
             li {
                 "Give it these permissions:"
                 ul {
-                    li { "Account, Cloudflare Tunnel, Edit" }
-                    li { "Zone, DNS, Edit" }
-                    li { "Zone, Zone, Read" }
+                    @for permission in cloudflare::TOKEN_PERMISSIONS {
+                        li { (permission) }
+                    }
                 }
             }
             li { "Under Zone Resources, include only the domain you want to use." }

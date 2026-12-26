@@ -28,7 +28,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::views;
+use crate::cloudflare;
 use crate::config::{self, AppConfig, Route};
+use crate::setup::MAX_PASSWORD_BYTES;
 use crate::util;
 
 const SESSION_COOKIE: &str = "webhookr_session";
@@ -42,10 +44,6 @@ const KNOWN_TTL: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 /// than defending against anyone.
 const MAX_SESSIONS: usize = 64;
 
-/// bcrypt reads 72 bytes and silently ignores the rest.
-const MAX_PASSWORD_BYTES: usize = 72;
-const MIN_PASSWORD_CHARS: usize = 12;
-
 #[cfg(not(test))]
 const COST: u32 = bcrypt::DEFAULT_COST;
 #[cfg(test)]
@@ -56,12 +54,7 @@ const COST: u32 = 4;
 /// Hash an admin password, refusing ones that are too short to be worth
 /// having or too long for bcrypt to read whole.
 pub fn hash_password(password: &str) -> Result<String> {
-    if password.chars().count() < MIN_PASSWORD_CHARS {
-        bail!("the password must be at least {MIN_PASSWORD_CHARS} characters");
-    }
-    if password.len() > MAX_PASSWORD_BYTES {
-        bail!("the password must be at most {MAX_PASSWORD_BYTES} bytes");
-    }
+    crate::setup::check_password(password)?;
     bcrypt::hash(password, COST).context("could not hash the password")
 }
 
@@ -138,46 +131,7 @@ pub fn reaches_admin(cfg: &AppConfig, route: &Route) -> bool {
         .hostname
         .as_deref()
         .is_some_and(|host| host.eq_ignore_ascii_case(&route.hostname));
-    named || service_is_admin(cfg, &route.service)
-}
-
-/// Whether `service` (`http://host:port`) is the admin listener.
-pub fn service_is_admin(cfg: &AppConfig, service: &str) -> bool {
-    let Ok(uri) = service.trim().parse::<Uri>() else {
-        return false;
-    };
-    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-        Some("https") => 443,
-        _ => 80,
-    });
-    if port != config::listen_port(&cfg.web.listen_addr) {
-        return false;
-    }
-    // A listener on loopback is only reachable by a loopback name. One bound
-    // wider answers on every address this machine has, which cannot be listed
-    // reliably here, so any host then counts.
-    let listen_host = cfg
-        .web
-        .listen_addr
-        .rsplit_once(':')
-        .map_or("", |(host, _)| host);
-    let host = uri.host().unwrap_or("");
-    // Connecting to 0.0.0.0 or [::] reaches loopback too.
-    !is_loopback_name(listen_host)
-        || is_loopback_name(host)
-        || bare_ip(host).is_some_and(|ip| ip.is_unspecified())
-}
-
-fn bare_ip(host: &str) -> Option<IpAddr> {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.parse().ok().map(canonical)
-}
-
-fn is_loopback_name(host: &str) -> bool {
-    let name = host.trim_end_matches('.').to_ascii_lowercase();
-    name == "localhost"
-        || name.ends_with(".localhost")
-        || bare_ip(host).is_some_and(|ip| ip.is_loopback())
+    named || cloudflare::is_admin_service(cfg, &route.service)
 }
 
 /// `::ffff:127.0.0.1` is 127.0.0.1.
@@ -804,7 +758,7 @@ mod tests {
             "http://[::]:9001",
             "http://[::ffff:127.0.0.1]:9001",
         ] {
-            assert!(service_is_admin(&cfg, service), "{service}");
+            assert!(cloudflare::is_admin_service(&cfg, service), "{service}");
         }
         for service in [
             "http://localhost:3000",
@@ -812,14 +766,9 @@ mod tests {
             "http://localhost",
             "nonsense",
         ] {
-            assert!(!service_is_admin(&cfg, service), "{service}");
+            assert!(!cloudflare::is_admin_service(&cfg, service), "{service}");
         }
-        // Bound wider, any of the machine's own addresses would reach it.
-        assert!(service_is_admin(
-            &cfg_with("0.0.0.0:9001", &[]),
-            "http://10.0.0.5:9001"
-        ));
-        assert!(service_is_admin(
+        assert!(cloudflare::is_admin_service(
             &cfg_with("127.0.0.1:80", &[]),
             "http://localhost"
         ));

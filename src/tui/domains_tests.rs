@@ -263,19 +263,6 @@ fn a_refused_route_returns_to_the_form_and_can_take_over() {
     assert_eq!(routes(&app.config).len(), 2);
 }
 
-#[test]
-fn addresses_are_read_as_ports_or_urls() {
-    assert_eq!(service("3000").unwrap(), "http://localhost:3000");
-    assert_eq!(service("10.0.0.2:80").unwrap(), "http://10.0.0.2:80");
-    assert_eq!(
-        service("https://localhost:8443/").unwrap(),
-        "https://localhost:8443"
-    );
-    for bad in ["", "0", "70000", "app", "ftp://x:1", ":80"] {
-        assert!(service(bad).is_err(), "{bad}");
-    }
-}
-
 // ----- saving next to other writers -----------------------------------------
 
 /// What another process writes while the TUI is open.

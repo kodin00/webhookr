@@ -497,7 +497,7 @@ pub enum BranchAction {
 pub enum WebAction {
     /// Turn the admin UI on (persisted to config.json)
     Enable {
-        /// Bind address (default: existing config or 127.0.0.1:9001). Put a reverse proxy with authentication in front before exposing it.
+        /// Bind address (default: existing config or 127.0.0.1:9001). Set a password (`webhookr web password`) before exposing it.
         #[arg(long)]
         addr: Option<String>,
         /// Override the listen port (1-65535)
@@ -2269,7 +2269,7 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 Some(h) => Some(config::validate_domain(h)?),
                 None => None,
             };
-            let (listen_addr, effective_hostname) = config::update_config(|cfg| {
+            let (listen_addr, effective_hostname, has_password) = config::update_config(|cfg| {
                 let mut target = addr.unwrap_or_else(|| {
                     if cfg.web.listen_addr.trim().is_empty() {
                         "127.0.0.1:9001".to_string()
@@ -2286,7 +2286,11 @@ fn cmd_web(action: WebAction) -> Result<()> {
                     cfg.web.hostname = next_host.clone();
                 }
                 cfg.web.validate(&cfg.listen_addr)?;
-                Ok((target, cfg.web.hostname.clone()))
+                Ok((
+                    target,
+                    cfg.web.hostname.clone(),
+                    !cfg.web.password_hash.is_empty(),
+                ))
             })?;
 
             println!(
@@ -2305,13 +2309,15 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 );
             }
             println!();
-            println!(
-                "{} The admin UI has NO authentication. Anyone who can reach it can set a",
-                style.warn_tag()
-            );
-            println!("   project's deploy command and run it as this user. Put a reverse proxy");
-            println!("   with authentication in front of it before exposing it.");
-            println!();
+            if !has_password {
+                println!(
+                    "{} The admin UI has NO login yet. Anyone who can reach it can set a",
+                    style.warn_tag()
+                );
+                println!("   project's deploy command and run it as this user. Set a password with");
+                println!("   'webhookr web password' before exposing it.");
+                println!();
+            }
             println!("{}", style.dim("restart 'webhookr serve' to start the UI"));
         }
         WebAction::Port { port } => {
@@ -2425,6 +2431,15 @@ fn cmd_web(action: WebAction) -> Result<()> {
                     style.dim("(none)")
                 ),
             }
+            println!(
+                "{} {}",
+                style.dim_pad("login:", 16),
+                if cfg.web.password_hash.is_empty() {
+                    style.yellow("none (set one with 'webhookr web password')")
+                } else {
+                    style.green("password")
+                }
+            );
         }
     }
     Ok(())
@@ -2501,7 +2516,7 @@ fn read_stdin_value() -> Result<String> {
 }
 
 /// Ask for a value on the terminal without showing it.
-fn prompt_hidden(label: &str) -> Result<String> {
+pub(crate) fn prompt_hidden(label: &str) -> Result<String> {
     use crossterm::{
         event::{read, Event, KeyCode, KeyEventKind, KeyModifiers},
         terminal,

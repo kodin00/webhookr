@@ -1,6 +1,6 @@
 //! `webhookr cloudflare ...` and `webhookr route ...`.
 
-use super::{certificate_warning, service, Zone, TOKEN_PERMISSIONS, TOKEN_URL};
+use super::{certificate_warning, Zone, TOKEN_PERMISSIONS, TOKEN_URL};
 use crate::config::{self, Route};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
@@ -150,7 +150,7 @@ fn connect(wanted: Option<String>) -> Result<()> {
             println!("  {permission}");
         }
         println!();
-        prompt_hidden("API token")?
+        crate::cli::prompt_hidden("API token (hidden): ")?
     } else {
         let mut text = String::new();
         io::stdin()
@@ -221,47 +221,12 @@ fn ask(label: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
-/// Read a line from the terminal without showing it.
-fn prompt_hidden(label: &str) -> Result<String> {
-    use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-
-    /// Restores the terminal however the prompt ends.
-    struct Raw;
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            let _ = disable_raw_mode();
-            println!();
-        }
-    }
-
-    print!("{label} (hidden): ");
-    io::stdout().flush()?;
-    enable_raw_mode().context("could not hide the input; pipe the value to stdin instead")?;
-    let _raw = Raw;
-    let mut value = String::new();
-    loop {
-        let Event::Key(key) = read()? else { continue };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        match key.code {
-            KeyCode::Enter => return Ok(value.trim().to_string()),
-            // Raw mode turns Ctrl-J (a pasted newline) into a key as well.
-            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Ok(value.trim().to_string())
-            }
-            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                bail!("cancelled")
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => value.clear(),
-            KeyCode::Char(c) => value.push(c),
-            KeyCode::Backspace => {
-                value.pop();
-            }
-            KeyCode::Esc => bail!("cancelled"),
-            _ => {}
-        }
+/// Say how to go ahead anyway, where that is possible.
+fn or_force(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<super::Taken>() {
+        anyhow::anyhow!("{error:#}. To replace it, run this again with --force")
+    } else {
+        error
     }
 }
 
@@ -388,7 +353,7 @@ fn ddns(action: DdnsAction) -> Result<()> {
             fixed,
             force,
         } => {
-            super::set_direct_record(&hostname, !fixed, force)?;
+            super::set_direct_record(&hostname, !fixed, force).map_err(or_force)?;
             println!(
                 "{} {} points at this server",
                 ok_tag(),
@@ -446,7 +411,7 @@ fn route_add(
 ) -> Result<()> {
     let cfg = config::load_config()?;
     let hostname = super::normalize_hostname(&hostname)?;
-    let service = service::service_from_arg(&service)?;
+    let service = super::parse_service(&service)?;
     let existing = cfg
         .cloudflare_tunnel
         .as_ref()
@@ -464,7 +429,8 @@ fn route_add(
             project_id,
         },
         force,
-    )?;
+    )
+    .map_err(or_force)?;
     println!(
         "{} {} leads to {service}",
         ok_tag(),

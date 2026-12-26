@@ -972,8 +972,9 @@ fn validate_compose_project(value: &str) -> Result<()> {
 
 /// Browser admin UI.
 ///
-/// Disabled unless explicitly turned on: the UI has no login of its own, so an
-/// upgrade or a stray config edit must never bring it up by accident.
+/// Disabled unless explicitly turned on: without `password_hash` the UI has no
+/// login, so an upgrade or a stray config edit must never bring it up by
+/// accident.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WebConfig {
     /// Master switch.

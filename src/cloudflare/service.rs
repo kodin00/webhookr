@@ -54,13 +54,27 @@ pub fn normalize_service(value: &str) -> Result<String> {
     Ok(format!("{}://{host}:{port}", url.scheme()))
 }
 
-/// A service as typed on the command line: a bare port means this machine.
-pub fn service_from_arg(value: &str) -> Result<String> {
+/// A service as people type it: a bare port means this machine, and the scheme
+/// may be left out.
+pub fn parse_service(value: &str) -> Result<String> {
     let value = value.trim();
-    match value.parse::<u16>() {
-        Ok(0) => bail!("invalid port 0 (use 1-65535)"),
-        Ok(port) => Ok(format!("http://localhost:{port}")),
-        Err(_) => normalize_service(value),
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return match value.parse::<u16>() {
+            Ok(port) if port > 0 => Ok(format!("http://localhost:{port}")),
+            _ => bail!("{value} is not a port (1-65535)"),
+        };
+    }
+    // Without a scheme the port has to be there: `app` alone is more likely a
+    // slip than a server on port 80.
+    match value.rsplit_once(':') {
+        Some((_, port))
+            if !value.contains("://")
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            normalize_service(&format!("http://{value}"))
+        }
+        _ => normalize_service(value),
     }
 }
 
@@ -111,25 +125,26 @@ pub fn check_exposure(cfg: &AppConfig, service: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a service is the admin UI. Does no lookups, so it is safe to call
+/// often; a name that is neither an address nor localhost counts as elsewhere.
+pub fn is_admin_service(cfg: &AppConfig, service: &str) -> bool {
+    parse(service).is_ok_and(|url| {
+        url.port_or_known_default() == Some(listen_port(&cfg.web.listen_addr))
+            && reaches_this_host(&url, false)
+    })
+}
+
 /// Routes that lead to an admin UI without a password. [`check_exposure`]
 /// stops new ones; this catches a password removed, or the admin UI moved to a
-/// routed port, afterwards. Does no lookups, so it is safe to call often.
+/// routed port, afterwards.
 pub fn exposed_admin_routes(cfg: &AppConfig) -> Vec<String> {
     if !cfg.web.password_hash.is_empty() {
         return Vec::new();
     }
-    let admin_port = listen_port(&cfg.web.listen_addr);
-    let Some(tunnel) = &cfg.cloudflare_tunnel else {
-        return Vec::new();
-    };
-    tunnel
-        .routes
+    cfg.cloudflare_tunnel
         .iter()
-        .filter(|route| {
-            parse(&route.service).is_ok_and(|url| {
-                url.port_or_known_default() == Some(admin_port) && reaches_this_host(&url, false)
-            })
-        })
+        .flat_map(|tunnel| &tunnel.routes)
+        .filter(|route| is_admin_service(cfg, &route.service))
         .map(|route| route.hostname.clone())
         .collect()
 }
@@ -238,8 +253,11 @@ mod tests {
         ] {
             assert!(normalize_service(bad).is_err(), "{bad}");
         }
-        assert_eq!(service_from_arg("3000").unwrap(), "http://localhost:3000");
-        assert!(service_from_arg("0").is_err());
+        assert_eq!(parse_service("3000").unwrap(), "http://localhost:3000");
+        assert_eq!(parse_service("10.0.0.5:80").unwrap(), "http://10.0.0.5:80");
+        for bad in ["0", "70000", "", "app", ":80", "localhost:0", "a/b"] {
+            assert!(parse_service(bad).is_err(), "{bad}");
+        }
     }
 
     fn check(cfg: &AppConfig, service: &str) -> Result<()> {

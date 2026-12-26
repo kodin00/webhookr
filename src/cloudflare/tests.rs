@@ -887,3 +887,16 @@ fn a_revoked_token_blocks_disconnect_unless_forced() {
     rig.env.disconnect(true, &|_| {}).unwrap();
     assert_eq!(rig.env.status(), Status::default());
 }
+
+#[test]
+fn addresses_that_no_longer_lead_here_are_forgotten() {
+    let mut cfg = config::AppConfig {
+        domain: Some("hooks.example.com".into()),
+        ..Default::default()
+    };
+    cfg.web.hostname = Some("https://admin.example.com/".into());
+    forget_addresses(&mut cfg, &["app.example.com".into()]);
+    assert!(cfg.domain.is_some() && cfg.web.hostname.is_some());
+    forget_addresses(&mut cfg, &["hooks.example.com".into(), "admin.example.com".into()]);
+    assert!(cfg.domain.is_none() && cfg.web.hostname.is_none());
+}

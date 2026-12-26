@@ -54,6 +54,17 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
     if cfg.web.enabled {
         cfg.web.validate(&cfg.listen_addr)?;
     }
+    // Adding such a route is refused, but the password can be removed or the UI
+    // moved to a routed port afterwards. Webhooks keep working either way.
+    let exposed = crate::cloudflare::exposed_admin_routes(&cfg);
+    if cfg.web.enabled && !exposed.is_empty() {
+        eprintln!(
+            "webhookr: NOT starting the admin UI: {} would publish it without a password. \
+             Run 'webhookr web password' and restart, or remove the route",
+            exposed.join(", ")
+        );
+        cfg.web.enabled = false;
+    }
     config::ensure_dirs()?;
 
     // Runs left `running` by a crash or restart would otherwise sit in-flight

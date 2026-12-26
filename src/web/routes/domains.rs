@@ -1,9 +1,9 @@
 //! Subdomains served through the Cloudflare Tunnel.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use axum::{
     extract::Query,
-    http::{StatusCode, Uri},
+    http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     Form,
 };
@@ -187,10 +187,10 @@ fn add_card(cfg: &AppConfig, tunnel: &TunnelConfig, form: &RouteForm, taken: boo
                     (views::checkbox(
                         "takeover",
                         false,
-                        "Replace the existing DNS record",
+                        "Replace what is there now",
                         Some(
-                            "Whatever uses this name now stops working. Check the record in the \
-                             Cloudflare dashboard first if you are not sure what it is for.",
+                            "Whatever uses this name now stops working. Check the Cloudflare \
+                             dashboard first if you are not sure what it is for.",
                         ),
                     ))
                 }
@@ -280,7 +280,7 @@ impl RouteForm {
     fn route(&self, cfg: &AppConfig, tunnel: &TunnelConfig) -> Result<Route> {
         let route = Route {
             hostname: hostname_in_zone(&self.subdomain, &tunnel.zone_name)?,
-            service: parse_service(&self.target)?,
+            service: cloudflare::parse_service(&self.target)?,
             project_id: self.project_id.trim().to_string(),
         };
         if !route.project_id.is_empty() && cfg.get(&route.project_id).is_none() {
@@ -328,46 +328,6 @@ pub(crate) fn hostname_in_zone(input: &str, zone: &str) -> Result<String> {
     Ok(hostname)
 }
 
-/// A port, `host:port` or `http(s)://host[:port]`, as the tunnel wants it.
-fn parse_service(input: &str) -> Result<String> {
-    let input = input.trim().trim_end_matches('/');
-    if input.bytes().all(|b| b.is_ascii_digit()) {
-        return match input.parse::<u16>() {
-            Ok(port) if port > 0 => Ok(format!("http://localhost:{port}")),
-            _ => bail!("enter the port your app listens on (1-65535), or its address"),
-        };
-    }
-    let with_scheme = if input.contains("://") {
-        input.to_string()
-    } else {
-        format!("http://{input}")
-    };
-    let uri: Uri = with_scheme
-        .parse()
-        .ok()
-        .with_context(|| format!("'{input}' is not an address like http://localhost:3000"))?;
-    let scheme = uri.scheme_str().unwrap_or("");
-    if scheme != "http" && scheme != "https" {
-        bail!("the address must start with http:// or https://");
-    }
-    let authority = uri.authority().context("the address has no host")?;
-    if authority.as_str().contains('@') {
-        bail!("the address may not contain a username or password");
-    }
-    if uri
-        .path_and_query()
-        .is_some_and(|path| path.as_str() != "/")
-    {
-        bail!("the address may not contain a path");
-    }
-    // `:0` and `:99999` parse as an authority without a usable port.
-    let has_port = authority.as_str().len() > authority.host().len();
-    if has_port && authority.port_u16().is_none_or(|port| port == 0) {
-        bail!("enter a port between 1 and 65535");
-    }
-    Ok(format!("{scheme}://{authority}"))
-}
-
 pub async fn add(Form(form): Form<RouteForm>) -> Result<Response, WebError> {
     let cfg = config::load_config()?;
     let Some(tunnel) = &cfg.cloudflare_tunnel else {
@@ -405,25 +365,14 @@ pub async fn add(Form(form): Form<RouteForm>) -> Result<Response, WebError> {
 }
 
 /// Word a failure from Cloudflare, spotting the one that has a way forward on
-/// this page: a DNS record somebody else created.
-///
-/// `add_route` has no error type for it, so this goes by its wording. A miss
-/// costs the takeover checkbox, never an unwanted takeover.
+/// this page: a name something else already uses.
 fn describe(error: &anyhow::Error, takeover: bool) -> AddError {
-    let message = format!("{error:#}");
-    let lower = message.to_lowercase();
-    let taken = !takeover
-        && lower.contains("record")
-        && ["exist", "already", "force", "not created by", "managed by"]
-            .iter()
-            .any(|word| lower.contains(word));
+    let taken = !takeover && error.is::<cloudflare::Taken>();
     AddError {
         message: if taken {
-            format!(
-                "{message}. To use the name anyway, tick “Replace the existing DNS record” below."
-            )
+            format!("{error:#}. To use the name anyway, tick “Replace what is there now” below.")
         } else {
-            message
+            format!("{error:#}")
         },
         taken,
     }
@@ -481,34 +430,8 @@ mod tests {
     }
 
     #[test]
-    fn a_target_is_a_port_or_an_origin() {
-        for (input, expected) in [
-            ("3000", "http://localhost:3000"),
-            ("localhost:3000", "http://localhost:3000"),
-            ("http://localhost:3000/", "http://localhost:3000"),
-            ("https://10.0.0.2", "https://10.0.0.2"),
-            ("http://[::1]:80", "http://[::1]:80"),
-        ] {
-            assert_eq!(parse_service(input).unwrap(), expected, "{input}");
-        }
-        for bad in [
-            "",
-            "0",
-            "70000",
-            "localhost:0",
-            "localhost:70000",
-            "ftp://localhost",
-            "http://localhost:3000/path",
-            "http://user:pw@localhost:3000",
-            "unix:/run/app.sock",
-        ] {
-            assert!(parse_service(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn only_a_foreign_dns_record_offers_a_takeover() {
-        let conflict = anyhow::anyhow!("app.example.com already has a DNS record (A 192.0.2.1)");
+        let conflict = cloudflare::Taken("app.example.com already has a DNS record".into()).into();
         assert!(describe(&conflict, false).taken);
         assert!(!describe(&conflict, true).taken, "it was already allowed");
         assert!(!describe(&anyhow::anyhow!("Cloudflare is unreachable"), false).taken);

@@ -200,7 +200,7 @@ impl AddForm {
         }
         Ok(Route {
             hostname,
-            service: service(self.target.value())?,
+            service: cloudflare::parse_service(self.target.value())?,
             project_id: self
                 .project
                 .checked_sub(1)
@@ -208,33 +208,6 @@ impl AddForm {
                 .map(|p| p.id.clone())
                 .unwrap_or_default(),
         })
-    }
-}
-
-/// A port, `host:port` or URL as the address cloudflared should use.
-fn service(typed: &str) -> Result<String> {
-    let typed = typed.trim().trim_end_matches('/');
-    if typed.is_empty() {
-        bail!("Enter the port the app listens on, such as 3000");
-    }
-    if typed.bytes().all(|b| b.is_ascii_digit()) {
-        return match typed.parse::<u16>() {
-            Ok(port) if port > 0 => Ok(format!("http://localhost:{port}")),
-            _ => bail!("{typed} is not a port (1-65535)"),
-        };
-    }
-    if typed.starts_with("http://") || typed.starts_with("https://") {
-        return Ok(typed.to_string());
-    }
-    match typed.rsplit_once(':') {
-        Some((host, port))
-            if !host.is_empty()
-                && !host.contains('/')
-                && port.parse::<u16>().is_ok_and(|p| p > 0) =>
-        {
-            Ok(format!("http://{typed}"))
-        }
-        _ => bail!("Enter a port such as 3000, or a URL such as http://localhost:3000"),
     }
 }
 

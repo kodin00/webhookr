@@ -22,8 +22,8 @@ pub use cli::{cli, route_cli, CloudflareAction, RouteAction};
 pub use ddns::background;
 #[allow(unused_imports)] // for the setup wizards and the web UI
 pub use service::{
-    certificate_warning, exposed_admin_routes, in_zone, normalize_hostname, normalize_service,
-    service_from_arg,
+    certificate_warning, exposed_admin_routes, in_zone, is_admin_service, normalize_hostname,
+    parse_service,
 };
 
 use crate::config::{self, AppConfig, DirectRecord, Route, TunnelConfig};
@@ -123,6 +123,19 @@ pub fn status() -> Status {
     Env::production().status()
 }
 
+/// The hostname is already in use by something webhookr did not set up. The one
+/// failure of [`add_route`] and [`set_direct_record`] that `force` gets past.
+#[derive(Debug)]
+pub struct Taken(pub(crate) String);
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Taken {}
+
 /// Everything outside this process, so tests can stand in for it.
 struct Env {
     api_base: String,
@@ -170,6 +183,17 @@ fn hostname_in(tunnel: &TunnelConfig, hostname: &str) -> Result<String> {
         );
     }
     Ok(hostname)
+}
+
+/// Stop advertising addresses that no longer lead here: the webhook URLs shown
+/// to the operator and the links in notifications are built from them.
+fn forget_addresses(cfg: &mut AppConfig, gone: &[String]) {
+    for address in [&mut cfg.domain, &mut cfg.web.hostname] {
+        let base = address.as_deref().and_then(config::domain_base_url);
+        if base.is_some_and(|base| gone.iter().any(|h| base == format!("https://{h}"))) {
+            *address = None;
+        }
+    }
 }
 
 fn target_of(tunnel_id: &str) -> String {
@@ -230,9 +254,10 @@ fn plan_dns(
         } else {
             "that webhookr did not create"
         };
-        bail!(
-            "{hostname} already has a DNS record {origin} ({records}). Use another hostname, delete the record in the Cloudflare dashboard, or replace it (--force on the command line)"
-        );
+        return Err(Taken(format!(
+            "{hostname} already has a DNS record {origin} ({records}). Use another hostname, or delete that record in the Cloudflare dashboard first"
+        ))
+        .into());
     }
     let mut change = DnsChange::default();
     let mut rest = existing;
@@ -592,7 +617,9 @@ impl Env {
         )?;
         ddns::forget();
         config::update_config(|cfg| {
-            cfg.cloudflare_tunnel = None;
+            let routes = cfg.cloudflare_tunnel.take().unwrap_or_default().routes;
+            let gone: Vec<String> = routes.into_iter().map(|r| r.hostname).collect();
+            forget_addresses(cfg, &gone);
             Ok(())
         })
     }
@@ -603,7 +630,7 @@ impl Env {
         let tunnel = connected(&cfg)?;
         let route = Route {
             hostname: hostname_in(tunnel, &route.hostname)?,
-            service: normalize_service(&route.service)?,
+            service: service::normalize_service(&route.service)?,
             project_id: route.project_id.trim().to_string(),
         };
         let hostname = &route.hostname;
@@ -688,6 +715,7 @@ impl Env {
         }
         let saved = config::update_config(|cfg| {
             tunnel_mut(cfg)?.routes.retain(|r| r.hostname != hostname);
+            forget_addresses(cfg, std::slice::from_ref(&hostname));
             Ok(())
         });
         saved.map_err(|e| {
