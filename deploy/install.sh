@@ -19,6 +19,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now webhookr
 
 echo "webhookr is installed and running."
 echo "Next steps:"
+echo "  webhookr init     # set up this server (Docker, updates, Cloudflare, registry)"
 echo "  webhookr status   # confirm the daemon is up"
 echo "  webhookr add      # register a project"
 echo "  webhookr key --id <id>   # get the project's webhook secret"

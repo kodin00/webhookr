@@ -201,11 +201,18 @@ async fn fetch(url: &str) -> Result<Vec<u8>> {
 
 /// The release asset for the platform this is running on.
 fn asset_name() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The release asset for a platform. The names are the ones `release.yml`
+/// publishes and `install.sh` downloads.
+fn asset_for(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Ok("webhookr-linux-x86_64"),
-        (os, arch) => bail!(
+        ("linux", "aarch64") => Ok("webhookr-linux-aarch64"),
+        _ => bail!(
             "there is no published build for {os}/{arch}; releases cover Linux \
-             x86_64 only, so update this one from source"
+             x86_64 and aarch64, so update this one from source"
         ),
     }
 }
@@ -330,7 +337,7 @@ mod tests {
     #[test]
     fn finds_the_checksum_for_an_asset() {
         let sums = "\
-aaaa1111  webhookr-linux-other
+aaaa1111  webhookr-linux-aarch64
 BBBB2222  webhookr-linux-x86_64
 ";
         assert_eq!(
@@ -339,7 +346,7 @@ BBBB2222  webhookr-linux-x86_64
             "hashes compare case-insensitively"
         );
         assert_eq!(
-            expected_sum(sums, "webhookr-linux-other").as_deref(),
+            expected_sum(sums, "webhookr-linux-aarch64").as_deref(),
             Some("aaaa1111")
         );
         assert_eq!(expected_sum(sums, "webhookr-linux-riscv64"), None);
@@ -415,15 +422,35 @@ BBBB2222  webhookr-linux-x86_64
     }
 
     #[test]
-    fn only_published_platforms_can_self_update() {
-        // Whatever this test runs on, the answer must be a decision rather than
-        // a panic — and on a platform with no published build, an explanation.
-        match asset_name() {
-            Ok(asset) => assert!(asset.starts_with("webhookr-linux-")),
-            Err(error) => {
-                let rendered = format!("{error:#}");
-                assert!(rendered.contains("no published build"), "{rendered}");
-            }
+    fn each_published_platform_updates_from_its_own_asset() {
+        assert_eq!(
+            asset_for("linux", "x86_64").unwrap(),
+            "webhookr-linux-x86_64"
+        );
+        assert_eq!(
+            asset_for("linux", "aarch64").unwrap(),
+            "webhookr-linux-aarch64"
+        );
+        // An unpublished platform gets an explanation, never another's binary.
+        for (os, arch) in [("linux", "arm"), ("linux", "riscv64"), ("macos", "aarch64")] {
+            let error = asset_for(os, arch).expect_err("not published");
+            let rendered = format!("{error:#}");
+            assert!(rendered.contains("no published build"), "{rendered}");
+            assert!(rendered.contains(&format!("{os}/{arch}")), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn the_release_workflow_publishes_what_self_update_downloads() {
+        let workflow = include_str!("../.github/workflows/release.yml");
+        let installer = include_str!("../install.sh");
+        for arch in ["x86_64", "aarch64"] {
+            assert!(asset_for("linux", arch).is_ok());
+            assert!(workflow.contains(&format!("arch: {arch}")), "{arch}");
+            assert!(installer.contains(&format!("arch=\"{arch}\"")), "{arch}");
+        }
+        for text in [workflow, installer] {
+            assert!(text.contains("webhookr-linux-$"));
         }
     }
 }
