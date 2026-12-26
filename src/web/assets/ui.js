@@ -213,3 +213,23 @@
   });
   show();
 })();
+
+// A `data-offline` notice shows while polling cannot reach the server, and
+// goes away with the first poll that gets through. htmx keeps polling either
+// way.
+(() => {
+  const notice = document.querySelector("[data-offline]");
+  if (!notice) return;
+  document.addEventListener("htmx:sendError", () => (notice.hidden = false));
+  document.addEventListener("htmx:afterOnLoad", () => (notice.hidden = true));
+})();
+
+// On a phone the main links are one row that scrolls sideways; bring the
+// current page's link into it.
+(() => {
+  const nav = document.querySelector(".nav-main");
+  const current = nav && nav.querySelector("[aria-current]");
+  if (!current) return;
+  const hidden = current.getBoundingClientRect().right - nav.getBoundingClientRect().right;
+  if (hidden > 0) nav.scrollLeft += hidden + 16;
+})();

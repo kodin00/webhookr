@@ -16,6 +16,31 @@ use std::sync::Mutex;
 /// I/O, never across an `.await`.
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
+/// Hold off other webhookr processes while a file is read, changed and written
+/// back: the daemon, the CLI and the TUI all edit the same files. Taken on a
+/// file of its own, because the target is replaced by every write.
+///
+/// Best-effort. A filesystem without locks (some network mounts) must not make
+/// the config read-only, and then this is no worse than having no lock.
+pub(crate) fn lock_across_processes(target: &Path) -> Option<fs::File> {
+    let mut name = target.file_name()?.to_os_string();
+    name.push(".lock");
+    let path = target.with_file_name(name);
+    fs::create_dir_all(path.parent()?).ok()?;
+    let file = open_lock(&path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Open a lock file, private: whoever can open it can hold everyone else up.
+pub(crate) fn open_lock(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// Directory that holds the config file.
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("WEBHOOKR_CONFIG_DIR") {
@@ -415,6 +440,10 @@ pub struct ProjectConfig {
     /// values resolve against `path`.
     #[serde(default)]
     pub working_dir: String,
+    /// Images in the self-hosted registry whose push deploys this project,
+    /// as `repo` (any tag) or `repo:tag`. Such a deploy skips the git pull.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_triggers: Vec<String>,
 }
 
 /// An extra branch a project deploys from the same checkout, with its own
@@ -530,6 +559,7 @@ impl ProjectConfig {
             branches: Vec::new(),
             infisical: InfisicalSource::default(),
             working_dir: String::new(),
+            image_triggers: Vec::new(),
         }
     }
 
@@ -687,6 +717,9 @@ impl ProjectConfig {
             if name.starts_with('-') {
                 bail!("merge_sources branch names may not start with '-'");
             }
+        }
+        for trigger in &self.image_triggers {
+            parse_image_trigger(trigger)?;
         }
         // The database block drives pre-deploy backups and rollback restores.
         // A typo in `mode` would silently pick an arbitrary reading, and
@@ -946,8 +979,9 @@ fn validate_compose_project(value: &str) -> Result<()> {
 
 /// Browser admin UI.
 ///
-/// Disabled unless explicitly turned on: the UI has no login of its own, so an
-/// upgrade or a stray config edit must never bring it up by accident.
+/// Disabled unless explicitly turned on: without `password_hash` the UI has no
+/// login, so an upgrade or a stray config edit must never bring it up by
+/// accident.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WebConfig {
     /// Master switch.
@@ -966,6 +1000,10 @@ pub struct WebConfig {
     /// behind an authenticating proxy, never a substitute for one.
     #[serde(default)]
     pub require_access_header: bool,
+    /// bcrypt hash of the admin password. Empty: no login, as before; the UI
+    /// then must not be given a tunnel route.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_hash: String,
 }
 
 fn default_web_addr() -> String {
@@ -979,6 +1017,7 @@ impl Default for WebConfig {
             listen_addr: default_web_addr(),
             hostname: None,
             require_access_header: false,
+            password_hash: String::new(),
         }
     }
 }
@@ -1217,6 +1256,151 @@ pub struct AppConfig {
     /// references one by id via [`ProjectConfig::infisical`].
     #[serde(default)]
     pub infisical_connections: Vec<InfisicalConnection>,
+    /// The Cloudflare zone and tunnel this server is connected to. Named apart
+    /// from the `cloudflare` key older versions wrote, which is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_tunnel: Option<TunnelConfig>,
+    /// Self-hosted image registry, when installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<RegistryConfig>,
+}
+
+/// The connected Cloudflare zone and tunnel. Tokens are in [`crate::vault`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TunnelConfig {
+    pub account_id: String,
+    pub zone_id: String,
+    pub zone_name: String,
+    pub tunnel_id: String,
+    pub tunnel_name: String,
+    /// Subdomains served through the tunnel.
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    /// DNS-only records pointing straight at this server.
+    #[serde(default)]
+    pub direct_records: Vec<DirectRecord>,
+}
+
+/// One subdomain served through the tunnel.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Route {
+    /// e.g. `app.example.com`.
+    pub hostname: String,
+    /// Where cloudflared sends it, e.g. `http://localhost:3000`.
+    pub service: String,
+    /// Project this route belongs to, for display. Empty: none.
+    #[serde(default)]
+    pub project_id: String,
+}
+
+/// One DNS-only A record.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DirectRecord {
+    pub hostname: String,
+    /// Keep the record on the current public IP.
+    #[serde(default)]
+    pub dynamic: bool,
+}
+
+/// Split an image trigger, `repo` or `repo:tag`, into its parts. The grammar is
+/// that of the registry API, so a trigger that could never match is an error
+/// instead of a push that silently does nothing.
+pub fn parse_image_trigger(raw: &str) -> Result<(&str, Option<&str>)> {
+    let (repo, tag) = match raw.rsplit_once(':') {
+        Some((repo, tag)) => (repo, Some(tag)),
+        None => (raw, None),
+    };
+    // Runs of lowercase letters and digits, joined by `.`, `_`, `__` or dashes.
+    let component = |part: &str| {
+        let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        part.starts_with(alnum)
+            && part.ends_with(alnum)
+            && part
+                .split(alnum)
+                .filter(|gap| !gap.is_empty())
+                .all(|gap| matches!(gap, "." | "_" | "__") || gap.chars().all(|c| c == '-'))
+    };
+    if repo.len() > 255 || !repo.split('/').all(component) {
+        bail!(
+            "image trigger {raw:?} must be an image name such as 'team/app' or 'team/app:main', \
+             in lowercase and without the registry address"
+        );
+    }
+    if let Some(tag) = tag {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if tag.len() > 128
+            || !tag.starts_with(word)
+            || !tag.chars().all(|c| word(c) || c == '.' || c == '-')
+        {
+            bail!("image trigger {raw:?} has an invalid tag");
+        }
+    }
+    Ok((repo, tag))
+}
+
+pub fn validate_registry_port(port: u16) -> Result<()> {
+    // Docker reads these as "no port", and projects may need them for a proxy
+    // of their own.
+    if port == 80 || port == 443 {
+        bail!("ports 80 and 443 stay free for your projects; choose another registry port");
+    }
+    // The registry does not run as root, and shares the host's network.
+    if port < 1024 {
+        bail!("the registry port must be 1024 or higher");
+    }
+    Ok(())
+}
+
+/// Contact address for the certificate account; empty means none.
+pub fn validate_acme_email(email: &str) -> Result<()> {
+    let valid = email.is_empty()
+        || (!email.starts_with('-')
+            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+            && email
+                .split_once('@')
+                .is_some_and(|(user, host)| !user.is_empty() && host.contains('.')));
+    if !valid {
+        bail!("{email:?} is not a valid email address");
+    }
+    Ok(())
+}
+
+/// The installed Zot registry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RegistryConfig {
+    pub hostname: String,
+    pub port: u16,
+    #[serde(default)]
+    pub acme_email: String,
+    #[serde(default)]
+    pub dynamic_dns: bool,
+}
+
+impl RegistryConfig {
+    /// `host:port`, as used in image names.
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.hostname, self.port)
+    }
+
+    /// Checks that need nothing but the values themselves.
+    pub fn validate(&self) -> Result<()> {
+        let label = |part: &str| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        if self.hostname.len() > 253
+            || self.hostname.split('.').count() < 2
+            || !self.hostname.split('.').all(label)
+        {
+            bail!("{:?} is not a valid hostname", self.hostname);
+        }
+        validate_registry_port(self.port)?;
+        validate_acme_email(&self.acme_email)?;
+        Ok(())
+    }
 }
 
 impl Default for AppConfig {
@@ -1230,6 +1414,8 @@ impl Default for AppConfig {
             telegram: TelegramConfig::default(),
             github_keys: Vec::new(),
             infisical_connections: Vec::new(),
+            cloudflare_tunnel: None,
+            registry: None,
         }
     }
 }
@@ -1448,9 +1634,12 @@ pub(crate) fn write_atomic(path: &Path, text: &str, owner_only: bool) -> Result<
     Ok(())
 }
 
-/// Persist config to disk. Takes [`CONFIG_LOCK`]; see [`save_config_inner`].
+/// Write a whole config. Only for tests, which start from one: anything else would
+/// overwrite what another process saved meanwhile, so use [`update_config`].
+#[cfg(test)]
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_across_processes(&config_path());
     save_config_inner(cfg)
 }
 
@@ -1472,6 +1661,7 @@ fn save_config_inner(cfg: &AppConfig) -> Result<()> {
 /// free. `f` is synchronous by design: never hold this guard across an `.await`.
 pub fn update_config<T>(f: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_across_processes(&config_path());
     let mut cfg = load_config()?;
     let out = f(&mut cfg)?;
     save_config_inner(&cfg)?;
@@ -1900,6 +2090,7 @@ mod tests {
             branches: Vec::new(),
             infisical: InfisicalSource::default(),
             working_dir: String::new(),
+            image_triggers: Vec::new(),
         };
         project.validate().unwrap();
     }
@@ -2278,6 +2469,60 @@ mod tests {
             config.projects[0].effective_working_dir(),
             PathBuf::from("/srv/site")
         );
+    }
+
+    #[test]
+    fn image_triggers_follow_the_registry_grammar() {
+        use super::parse_image_trigger;
+        assert_eq!(parse_image_trigger("app").unwrap(), ("app", None));
+        assert_eq!(
+            parse_image_trigger("team/my-app.web:v1.2_rc-1").unwrap(),
+            ("team/my-app.web", Some("v1.2_rc-1"))
+        );
+        parse_image_trigger("a--b/c__d").unwrap();
+        for bad in [
+            "",
+            ":main",
+            "app:",
+            "App",
+            "/app",
+            "app/",
+            "a..b",
+            "a._b",
+            "app:.x",
+            "app:a b",
+            "registry.example.com:5443/app",
+            "registry.example.com:5443/app:main",
+        ] {
+            assert!(parse_image_trigger(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn registry_settings_are_validated() {
+        let registry = |hostname: &str, port, email: &str| super::RegistryConfig {
+            hostname: hostname.into(),
+            port,
+            acme_email: email.into(),
+            dynamic_dns: false,
+        };
+        registry("r.example.com", 5443, "").validate().unwrap();
+        registry("r.example.com", 5443, "ops@example.com")
+            .validate()
+            .unwrap();
+        for bad in [
+            registry("", 5443, ""),
+            registry("localhost", 5443, ""),
+            registry("-r.example.com", 5443, ""),
+            registry("r.example.com/x", 5443, ""),
+            registry("r.example.com", 443, ""),
+            registry("r.example.com", 80, ""),
+            registry("r.example.com", 0, ""),
+            registry("r.example.com", 5443, "ops"),
+            registry("r.example.com", 5443, "--server@example.com"),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

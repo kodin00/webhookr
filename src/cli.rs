@@ -355,6 +355,23 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Set up this server: OS updates, Docker, Cloudflare Tunnel, image registry
+    Init(crate::setup::InitArgs),
+    /// Manage the Cloudflare Tunnel connection and dynamic DNS
+    Cloudflare {
+        #[command(subcommand)]
+        action: crate::cloudflare::CloudflareAction,
+    },
+    /// Manage which subdomain reaches which app through the tunnel
+    Route {
+        #[command(subcommand)]
+        action: crate::cloudflare::RouteAction,
+    },
+    /// Manage the self-hosted Zot image registry
+    Registry {
+        #[command(subcommand)]
+        action: crate::registry::RegistryAction,
+    },
     /// Replace this binary with the latest published build
     Update {
         /// Report what would change without downloading anything
@@ -480,7 +497,7 @@ pub enum BranchAction {
 pub enum WebAction {
     /// Turn the admin UI on (persisted to config.json)
     Enable {
-        /// Bind address (default: existing config or 127.0.0.1:9001). Put a reverse proxy with authentication in front before exposing it.
+        /// Bind address (default: existing config or 127.0.0.1:9001). Set a password (`webhookr web password`) before exposing it.
         #[arg(long)]
         addr: Option<String>,
         /// Override the listen port (1-65535)
@@ -494,6 +511,12 @@ pub enum WebAction {
     Port {
         /// Port number (e.g. 9005) or host:port (e.g. 0.0.0.0:9005)
         port: String,
+    },
+    /// Set the admin UI password (asked for, or read from stdin when piped)
+    Password {
+        /// Remove the password instead, going back to no login
+        #[arg(long)]
+        clear: bool,
     },
     /// Turn the admin UI off
     Disable,
@@ -743,6 +766,10 @@ async fn handle(cmd: Commands) -> Result<()> {
             logs_only,
             dry_run,
         } => cmd_clear_cache(all, build_cache_only, docker_only, logs_only, dry_run).await,
+        Commands::Init(args) => crate::setup::cli(args).await,
+        Commands::Cloudflare { action } => crate::cloudflare::cli(action).await,
+        Commands::Route { action } => crate::cloudflare::route_cli(action).await,
+        Commands::Registry { action } => crate::registry::cli(action).await,
         Commands::Update { check } => cmd_update(check).await,
         Commands::Version { offline } => cmd_version(offline).await,
     }
@@ -1030,22 +1057,30 @@ fn apply_branch_key(t: &mut config::BranchTarget, key: &str, value: &str) -> Res
 
 fn cmd_branch(action: BranchAction) -> Result<()> {
     let style = Style::stdout();
-    let mut cfg = config::load_config()?;
-    match action {
-        BranchAction::List { project } => {
-            let p = cfg
-                .get(&project)
-                .context(format!("unknown project id: {project}"))?;
-            println!(
-                "{} {}",
-                target_summary(&p.target(&p.branch).unwrap_or_else(|| p.clone())),
-                style.dim("(primary)")
-            );
-            for t in p.targets().iter().skip(1) {
-                println!("{}", target_summary(t));
-            }
-            return Ok(());
+    if let BranchAction::List { project } = &action {
+        let cfg = config::load_config()?;
+        let p = cfg
+            .get(project)
+            .context(format!("unknown project id: {project}"))?;
+        println!(
+            "{} {}",
+            target_summary(&p.target(&p.branch).unwrap_or_else(|| p.clone())),
+            style.dim("(primary)")
+        );
+        for t in p.targets().iter().skip(1) {
+            println!("{}", target_summary(t));
         }
+        return Ok(());
+    }
+    let done = config::update_config(|cfg| change_branch(cfg, action))?;
+    println!("{} {done}", style.ok_tag());
+    Ok(())
+}
+
+/// Apply a change to a project's branches; returns what to tell the user.
+fn change_branch(cfg: &mut config::AppConfig, action: BranchAction) -> Result<String> {
+    match action {
+        BranchAction::List { .. } => bail!("listing branches changes nothing"),
         BranchAction::Add {
             project,
             branch,
@@ -1082,7 +1117,7 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
             t.compose_profiles = profiles;
             p.branches.push(t);
             p.validate()?;
-            println!("{} added branch '{branch}' to {project}", style.ok_tag());
+            Ok(format!("added branch '{branch}' to {project}"))
         }
         BranchAction::Remove { project, branch } => {
             let p = cfg
@@ -1102,10 +1137,7 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 );
             }
             p.validate()?;
-            println!(
-                "{} removed branch '{branch}' from {project}",
-                style.ok_tag()
-            );
+            Ok(format!("removed branch '{branch}' from {project}"))
         }
         BranchAction::Set {
             project,
@@ -1123,11 +1155,9 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 .with_context(|| format!("{project} has no extra branch '{branch}'"))?;
             apply_branch_key(t, &key, &value)?;
             p.validate()?;
-            println!("{} updated '{branch}' of {project}: {key}", style.ok_tag());
+            Ok(format!("updated '{branch}' of {project}: {key}"))
         }
     }
-    config::save_config(&cfg)?;
-    Ok(())
 }
 
 fn display_or_dash(value: &str) -> &str {
@@ -1540,7 +1570,10 @@ fn cmd_add(
     }
     project.validate()?;
 
-    let mut cfg = config::load_config()?;
+    let cfg = config::update_config(|cfg| {
+        cfg.upsert(project.clone());
+        Ok(cfg.clone())
+    })?;
     if !project.github_key_id.is_empty() && cfg.github_key(&project).is_none() {
         println!(
             "{} github key '{}' is not configured yet (see 'webhookr github-key list')",
@@ -1548,8 +1581,6 @@ fn cmd_add(
             project.github_key_id
         );
     }
-    cfg.upsert(project.clone());
-    config::save_config(&cfg)?;
 
     let hook_url = webhook_url(&cfg, &project.id);
     println!();
@@ -1603,8 +1634,7 @@ fn cmd_edit(
 ) -> Result<()> {
     let style = Style::stdout();
     let id = resolve_id(target, id)?;
-    let mut cfg = config::load_config()?;
-    {
+    let project = config::update_config(|cfg| {
         let p = cfg
             .get_mut(&id)
             .context(format!("unknown project id: {id}"))?;
@@ -1654,20 +1684,22 @@ fn cmd_edit(
             p.github_key_id = v.trim().to_string();
         }
         p.validate()?;
-    }
-    config::save_config(&cfg)?;
+        Ok(p.clone())
+    })?;
 
-    let p = cfg.get(&id).expect("project exists");
-    println!("{} updated project {}:", style.ok_tag(), style.cyan(&p.id));
-    print_project(p, &style);
+    println!(
+        "{} updated project {}:",
+        style.ok_tag(),
+        style.cyan(&project.id)
+    );
+    print_project(&project, &style);
     Ok(())
 }
 
 fn cmd_remove(target: Option<String>, id: Option<String>, yes: bool) -> Result<()> {
     let style = Style::stdout();
     let id = resolve_id(target, id)?;
-    let mut cfg = config::load_config()?;
-    let p = cfg
+    let p = config::load_config()?
         .remove(&id)
         .context(format!("unknown project id: {id}"))?;
 
@@ -1681,7 +1713,11 @@ fn cmd_remove(target: Option<String>, id: Option<String>, yes: bool) -> Result<(
         }
     }
 
-    config::save_config(&cfg)?;
+    // Applied to a fresh copy: the prompt above may have been open for a while.
+    config::update_config(|cfg| {
+        cfg.remove(&id);
+        Ok(())
+    })?;
     // The stored deploy secrets go with the project. Best-effort: the config
     // is already saved, so a failed cleanup is a warning, not a failed
     // removal.
@@ -1736,20 +1772,17 @@ fn cmd_key(target: Option<String>, id: Option<String>, rotate: bool) -> Result<(
         resolve_id(target, id)?
     };
 
-    let mut cfg = config::load_config()?;
-    {
-        let p = cfg
-            .get_mut(&resolved_id)
-            .context(format!("unknown project id: {resolved_id}"))?;
-        if rotate {
-            p.secret = util::generate_secret();
-        }
-    }
-    if rotate {
-        config::save_config(&cfg)?;
-    }
+    let unknown = || format!("unknown project id: {resolved_id}");
+    let cfg = if rotate {
+        config::update_config(|cfg| {
+            cfg.get_mut(&resolved_id).with_context(unknown)?.secret = util::generate_secret();
+            Ok(cfg.clone())
+        })?
+    } else {
+        config::load_config()?
+    };
 
-    let p = cfg.get(&resolved_id).expect("project exists");
+    let p = cfg.get(&resolved_id).with_context(unknown)?;
     let url = webhook_url(&cfg, &p.id);
     if rotate {
         println!(
@@ -2239,7 +2272,7 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 Some(h) => Some(config::validate_domain(h)?),
                 None => None,
             };
-            let (listen_addr, effective_hostname) = config::update_config(|cfg| {
+            let (listen_addr, effective_hostname, has_password) = config::update_config(|cfg| {
                 let mut target = addr.unwrap_or_else(|| {
                     if cfg.web.listen_addr.trim().is_empty() {
                         "127.0.0.1:9001".to_string()
@@ -2256,7 +2289,11 @@ fn cmd_web(action: WebAction) -> Result<()> {
                     cfg.web.hostname = next_host.clone();
                 }
                 cfg.web.validate(&cfg.listen_addr)?;
-                Ok((target, cfg.web.hostname.clone()))
+                Ok((
+                    target,
+                    cfg.web.hostname.clone(),
+                    !cfg.web.password_hash.is_empty(),
+                ))
             })?;
 
             println!(
@@ -2275,13 +2312,15 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 );
             }
             println!();
-            println!(
-                "{} The admin UI has NO authentication. Anyone who can reach it can set a",
-                style.warn_tag()
-            );
-            println!("   project's deploy command and run it as this user. Put a reverse proxy");
-            println!("   with authentication in front of it before exposing it.");
-            println!();
+            if !has_password {
+                println!(
+                    "{} The admin UI has NO login yet. Anyone who can reach it can set a",
+                    style.warn_tag()
+                );
+                println!("   project's deploy command and run it as this user. Set a password with");
+                println!("   'webhookr web password' before exposing it.");
+                println!();
+            }
             println!("{}", style.dim("restart 'webhookr serve' to start the UI"));
         }
         WebAction::Port { port } => {
@@ -2306,6 +2345,32 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 "{}",
                 style.dim("restart 'webhookr serve' to apply the new port")
             );
+        }
+        WebAction::Password { clear: true } => {
+            crate::web::auth::clear_password(None)?;
+            println!(
+                "{} admin UI password removed; the UI has no login now",
+                style.ok_tag()
+            );
+        }
+        WebAction::Password { clear: false } => {
+            let password = if io::stdin().is_terminal() {
+                let password = prompt_hidden("new password: ")?;
+                if prompt_hidden("repeat it: ")? != password {
+                    bail!("the passwords do not match");
+                }
+                password
+            } else {
+                read_stdin_value()?
+            };
+            crate::web::auth::set_password(&password, None)?;
+            println!(
+                "{} admin UI password set; everyone signed in has to sign in again",
+                style.ok_tag()
+            );
+            if let Some(problem) = crate::host::settings_mismatch("web password") {
+                println!("{} {problem}", style.warn_tag());
+            }
         }
         WebAction::Disable => {
             config::update_config(|cfg| {
@@ -2372,6 +2437,15 @@ fn cmd_web(action: WebAction) -> Result<()> {
                     style.dim("(none)")
                 ),
             }
+            println!(
+                "{} {}",
+                style.dim_pad("login:", 16),
+                if cfg.web.password_hash.is_empty() {
+                    style.yellow("none (set one with 'webhookr web password')")
+                } else {
+                    style.green("password")
+                }
+            );
         }
     }
     Ok(())
@@ -2445,6 +2519,48 @@ fn read_stdin_value() -> Result<String> {
         .read_to_string(&mut buf)
         .context("could not read the value from stdin")?;
     Ok(strip_one_trailing_newline(&buf))
+}
+
+/// Ask for a value on the terminal without showing it.
+pub(crate) fn prompt_hidden(label: &str) -> Result<String> {
+    use crossterm::{
+        event::{read, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal,
+    };
+
+    // Restores the terminal on every way out, including an error or a panic.
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+            eprintln!();
+        }
+    }
+
+    // stderr, so the prompt still shows when stdout is redirected.
+    eprint!("{label}");
+    io::stderr().flush()?;
+    terminal::enable_raw_mode().context("could not hide the input")?;
+    let _raw = Raw;
+    let mut value = String::new();
+    loop {
+        let Event::Key(key) = read()? else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter => return Ok(value),
+            KeyCode::Char('c' | 'd') if control => bail!("cancelled"),
+            KeyCode::Char('u') if control => value.clear(),
+            KeyCode::Char(_) if control => {}
+            KeyCode::Char(c) => value.push(c),
+            KeyCode::Backspace => {
+                value.pop();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Drop exactly one terminator: `\r\n` when that is the ending, else a bare
@@ -2747,20 +2863,21 @@ fn cmd_infisical_add(
 }
 
 fn cmd_infisical_remove(id: String) -> Result<()> {
-    let mut cfg = config::load_config()?;
-    let users = cfg.projects_using_infisical(&id);
-    if !users.is_empty() {
-        bail!(
-            "connection '{}' is still used by: {}; point those projects at another connection \
-             or clear their source first",
-            id,
-            users.join(", ")
-        );
-    }
-    if cfg.remove_infisical_connection(&id).is_none() {
-        bail!("unknown Infisical connection: {id}");
-    }
-    config::save_config(&cfg)?;
+    config::update_config(|cfg| {
+        let users = cfg.projects_using_infisical(&id);
+        if !users.is_empty() {
+            bail!(
+                "connection '{}' is still used by: {}; point those projects at another connection \
+                 or clear their source first",
+                id,
+                users.join(", ")
+            );
+        }
+        if cfg.remove_infisical_connection(&id).is_none() {
+            bail!("unknown Infisical connection: {id}");
+        }
+        Ok(())
+    })?;
     println!("removed connection: {id}");
     Ok(())
 }
@@ -2925,19 +3042,20 @@ async fn cmd_github_key_add(
 fn cmd_github_key_remove(target: Option<String>, id: Option<String>) -> Result<()> {
     let style = Style::stdout();
     let id = resolve_id(target, id)?;
-    let mut cfg = config::load_config()?;
-    let users = projects_using_github_key(&cfg, &id);
-    if !users.is_empty() {
-        bail!(
-            "github key '{}' is still used by: {}; unlink those projects first (`webhookr edit <id> --github-key \"\"`)",
-            id,
-            users.join(", ")
-        );
-    }
-    if cfg.remove_key(&id).is_none() {
-        bail!("unknown github key: {id}");
-    }
-    config::save_config(&cfg)?;
+    config::update_config(|cfg| {
+        let users = projects_using_github_key(cfg, &id);
+        if !users.is_empty() {
+            bail!(
+                "github key '{}' is still used by: {}; unlink those projects first (`webhookr edit <id> --github-key \"\"`)",
+                id,
+                users.join(", ")
+            );
+        }
+        if cfg.remove_key(&id).is_none() {
+            bail!("unknown github key: {id}");
+        }
+        Ok(())
+    })?;
     println!("{} removed github key: {}", style.ok_tag(), style.cyan(&id));
     Ok(())
 }
@@ -3720,6 +3838,23 @@ mod tests {
             panic!("expected web port with host");
         };
         assert_eq!(port, "0.0.0.0:9005");
+    }
+
+    #[test]
+    fn web_password_takes_no_value_on_the_command_line() {
+        for (args, expected) in [
+            (vec!["webhookr", "web", "password"], false),
+            (vec!["webhookr", "web", "password", "--clear"], true),
+        ] {
+            let Commands::Web {
+                action: WebAction::Password { clear },
+            } = parse(&args)
+            else {
+                panic!("expected web password");
+            };
+            assert_eq!(clear, expected);
+        }
+        assert!(Cli::try_parse_from(["webhookr", "web", "password", "hunter2"]).is_err());
     }
 
     #[test]

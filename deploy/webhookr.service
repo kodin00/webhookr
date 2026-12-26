@@ -1,6 +1,7 @@
 [Unit]
 Description=webhookr webhook daemon
-After=network-online.target
+# Only an order: without Docker installed, docker.service is ignored.
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]

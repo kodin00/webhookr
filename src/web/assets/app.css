@@ -84,6 +84,7 @@ body { display: grid; grid-template-columns: 15rem minmax(0, 1fr); min-height: 1
 .sidebar-foot { padding: 0 0.65rem; color: var(--muted); font-size: 0.78rem; }
 .sidebar-foot p { margin: 0.5rem 0 0; }
 .sidebar-foot .button { margin-left: -0.55rem; }
+.sidebar-foot form { margin: 0; }
 
 main { width: 100%; max-width: 66rem; padding: 1.75rem 2rem 4rem; }
 
@@ -372,6 +373,11 @@ input[type="number"] { max-width: 8rem; }
 
 .input-row { display: flex; gap: 0.4rem; align-items: center; }
 .input-row input { flex: 1; min-width: 0; }
+.suffix { color: var(--muted); overflow-wrap: anywhere; }
+input.port { max-width: 8rem; }
+/* A labelled control that is not a single input, so cannot be a <label>. */
+.form-field { margin-bottom: 1rem; max-width: 46rem; }
+.form-label { display: block; margin-bottom: 0.3rem; font-size: 0.92rem; font-weight: 600; }
 
 .filters { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
 .filters select { width: auto; }
@@ -563,6 +569,46 @@ label.checkbox:hover .checkbox-box { border-color: var(--text); }
 .dialog p { margin: 0 0 1.25rem; }
 .dialog .actions { justify-content: flex-end; }
 
+/* ----- pages outside the shell: sign-in and setup ------------------------ */
+
+body.bare { display: block; }
+.bare main { max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
+.bare .brand { margin: 0 0 1.25rem; padding: 0; }
+.bare h1 { font-size: 1.35rem; }
+.bare .form label { max-width: none; }
+.code-input { max-width: 14rem; font-size: 1.15rem; letter-spacing: 0.12em; text-transform: uppercase; }
+.code-input::placeholder { letter-spacing: 0.12em; }
+.quit { margin-top: 1.5rem; }
+
+.steps ol { display: flex; gap: 0.35rem 1.25rem; margin: 0 0 1.25rem; padding: 0; list-style: none; counter-reset: step; flex-wrap: wrap; }
+.steps li { counter-increment: step; color: var(--muted); font-size: 0.9rem; }
+.steps li::before { content: counter(step) " "; font-variant-numeric: tabular-nums; }
+.steps li:has([aria-current]) { color: var(--text); font-weight: 650; }
+
+.howto { margin: 0 0 1.25rem; padding-left: 1.25rem; }
+.howto li { margin-bottom: 0.35rem; }
+.howto ul { margin: 0.35rem 0; padding-left: 1.1rem; }
+
+/* What a run will do, and how far it is. */
+.plan { padding-left: 1.25rem; }
+.plan li { margin-bottom: 0.6rem; }
+.plan .hint { overflow-wrap: anywhere; }
+.progress { margin: 0 0 1rem; padding: 0; list-style: none; }
+.progress li { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); align-items: center; padding: 0.3rem 0; }
+.progress .badge { justify-self: start; }
+.bare .log-toggle { margin-bottom: 0.75rem; }
+.bare .actions + .log-toggle { margin-top: 1.25rem; }
+.bare .form + .actions { margin-top: 0.6rem; }
+.bare .field + .checkbox, .bare .field + .form { margin-top: 1rem; }
+
+/* Shown once and gone: worth more than the usual card edge. */
+.card.once { border: 2px solid var(--warn); }
+
+/* Fields that only apply while the checkbox before them is ticked. */
+.reveal-body { display: none; margin: 0 0 1rem 0.5rem; padding-left: 1.2rem; border-left: 2px solid var(--border); }
+.reveal:has(> .checkbox > :checked) > .reveal-body { display: block; }
+.reveal-body > :last-child { margin-bottom: 0; }
+
 /* ----- tables and lists ------------------------------------------------- */
 
 .table-scroll { overflow-x: auto; }
@@ -588,6 +634,21 @@ td.result { min-width: 14rem; overflow-wrap: anywhere; }
 .run-list .meta { grid-column: 2; }
 .run-result { overflow-wrap: anywhere; }
 
+.route-list, .link-list { list-style: none; margin: 0; padding: 0; }
+.route-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+.route-list li:last-child { border-bottom: 0; }
+.route-list form { margin: 0; }
+.route-main { min-width: 0; overflow-wrap: anywhere; }
+.route-main > a { font-weight: 600; }
+.link-list li { display: flex; align-items: baseline; gap: 0.75rem; padding: 0.3rem 0; flex-wrap: wrap; }
+
 /* ----- logs ------------------------------------------------------------- */
 
 .log-toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.88rem; cursor: pointer; }
@@ -604,6 +665,8 @@ td.result { min-width: 14rem; overflow-wrap: anywhere; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* Code to copy keeps its line breaks; it scrolls sideways instead. */
+.log.code { white-space: pre; overflow-wrap: normal; }
 .log.cmd-preview { max-height: none; padding: 0.55rem 0.75rem; }
 #cmd-preview-wrap .field-label { display: block; margin-bottom: 0.3rem; }
 
@@ -650,7 +713,8 @@ details summary { margin: 0.75rem 0; color: var(--muted); font-size: 0.9rem; cur
   .sidebar .nav-main { order: 1; flex: 1 0 100%; flex-direction: row; margin: 0 -0.6rem; overflow-x: auto; }
   /* The dashboard lists the same projects; here they would bury the page. */
   .sidebar .nav-projects, .sidebar-foot p { display: none; }
-  .sidebar-foot { margin-left: auto; padding: 0; }
+  .sidebar-foot { display: flex; margin-left: auto; padding: 0; }
+  .sidebar-foot .button { margin-left: 0; }
   main { padding: 1.25rem 1rem 3rem; }
   .project-row { grid-template-columns: minmax(0, 1fr); }
   .project-row > .history, .project-row > .actions { grid-row: auto; }

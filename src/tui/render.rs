@@ -25,28 +25,28 @@ use crate::state::RunRecord;
 use crate::update;
 use crate::util;
 
-const ACCENT: Color = Color::Cyan;
-const GOOD: Color = Color::Green;
+pub(crate) const ACCENT: Color = Color::Cyan;
+pub(crate) const GOOD: Color = Color::Green;
 const WARN: Color = Color::Yellow;
-const BAD: Color = Color::Red;
-const RUNNING: Color = Color::Blue;
+pub(crate) const BAD: Color = Color::Red;
+pub(crate) const RUNNING: Color = Color::Blue;
 
-const SPINNER: [&str; 8] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇", "⠏", "⠛"];
+pub(crate) const SPINNER: [&str; 8] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇", "⠏", "⠛"];
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 /// Below this width the home screen drops the detail pane and the project
 /// form drops its step list, rather than squeezing both halves unreadable.
 const TWO_PANES: u16 = 72;
 
-fn dim() -> Style {
+pub(crate) fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-fn bold() -> Style {
+pub(crate) fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-fn accent() -> Style {
+pub(crate) fn accent() -> Style {
     bold().fg(ACCENT)
 }
 
@@ -86,11 +86,12 @@ impl App {
             Screen::Wizard(w) => self.render_wizard(f, w),
             Screen::ServerSettings(s) => render_server_settings(f, s),
             Screen::Log(view) => self.render_log(f, view),
+            Screen::Domains(domains) => self.render_domains(f, domains),
         }
         self.screen = screen;
     }
 
-    fn spinner(&self) -> &'static str {
+    pub(super) fn spinner(&self) -> &'static str {
         SPINNER[self.ticks % SPINNER.len()]
     }
 
@@ -755,7 +756,7 @@ fn verify_label(mode: &str) -> &'static str {
     VERIFY[usize::from(mode == "token")].0
 }
 
-fn render_choices(f: &mut Frame, area: Rect, title: &str, options: &[(&str, &str)], chosen: usize) {
+pub(crate) fn render_choices(f: &mut Frame, area: Rect, title: &str, options: &[(&str, &str)], chosen: usize) {
     let lines: Vec<Line> = options
         .iter()
         .enumerate()
@@ -937,7 +938,11 @@ fn render_server_settings(f: &mut Frame, s: &ServerSettings) {
     };
     let lines = vec![
         Line::from(web),
-        note("Has no login of its own; keep it behind a proxy.".into()),
+        note(if s.web_password {
+            "Asks for the admin password.".into()
+        } else {
+            "Has no password, so keep it private. `webhookr init` sets one.".into()
+        }),
         Line::raw(""),
         input(1, "Web UI address", &s.web_addr, "not set"),
         note("A port, or host:port such as 127.0.0.1:9001".into()),
@@ -1014,7 +1019,7 @@ fn render_clear_cache(f: &mut Frame, all_images: bool) {
 // ----- building blocks ------------------------------------------------------
 
 /// The rows shared by full-screen views: header, body, message, key hints.
-fn screen_rows(f: &Frame, header: u16) -> [Rect; 4] {
+pub(crate) fn screen_rows(f: &Frame, header: u16) -> [Rect; 4] {
     Layout::vertical([
         Constraint::Length(header),
         Constraint::Fill(1),
@@ -1024,7 +1029,7 @@ fn screen_rows(f: &Frame, header: u16) -> [Rect; 4] {
     .areas(f.area().inner(Margin::new(1, 0)))
 }
 
-fn pane(title: &str) -> Block<'static> {
+pub(crate) fn pane(title: &str) -> Block<'static> {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim())
@@ -1055,7 +1060,7 @@ fn popup_area(f: &Frame, width: u16, height: u16) -> Rect {
 
 /// A box over the current screen, as tall as its wrapped text needs, with the
 /// keys that answer it on its last row.
-fn popup(f: &mut Frame, title: &str, width: u16, lines: Vec<Line>, keys: &[(&str, &str)]) {
+pub(crate) fn popup(f: &mut Frame, title: &str, width: u16, lines: Vec<Line>, keys: &[(&str, &str)]) {
     let block = popup_block(title);
     let text = Paragraph::new(lines).wrap(Wrap { trim: true });
     // Two border and two padding columns either side of the text.
@@ -1085,18 +1090,41 @@ fn wrapped_height(text: &Paragraph, width: u16) -> u16 {
     (0..area.height).rev().find(used).map_or(0, |y| y + 1)
 }
 
-fn field(label: &str, value: &str) -> Line<'static> {
+pub(crate) fn field(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label:<11}"), dim()),
         Span::raw(value.to_string()),
     ])
 }
 
-fn error_line(error: &str) -> Line<'static> {
+pub(crate) fn error_line(error: &str) -> Line<'static> {
     Line::styled(error.to_string(), bold().fg(BAD))
 }
 
-fn key_hints(hints: &[(&str, &str)]) -> Line<'static> {
+/// An error in the one-line message row, or in a box over the bottom of the
+/// body when it is too long for that: Cloudflare's and Docker's often are.
+pub(crate) fn render_error(f: &mut Frame, body: Rect, message: Rect, error: &str) {
+    let text = Paragraph::new(error_line(error)).wrap(Wrap { trim: true });
+    if error.chars().count() <= message.width as usize {
+        f.render_widget(text, message);
+        return;
+    }
+    let rows = wrapped_height(&text, body.width.saturating_sub(4).max(1));
+    let height = (rows + 2).min(body.height);
+    // At the bottom, so the answer being corrected stays visible.
+    let area = Rect {
+        y: body.y + body.height - height,
+        height,
+        ..body
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(
+        text.block(pane("That did not work").border_style(Style::new().fg(BAD))),
+        area,
+    );
+}
+
+pub(crate) fn key_hints(hints: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for (i, (key, action)) in hints.iter().enumerate() {
         if i > 0 {
@@ -1110,7 +1138,7 @@ fn key_hints(hints: &[(&str, &str)]) -> Line<'static> {
 
 /// A text field's visible part with a block cursor. A value longer than the
 /// field scrolls so the cursor is always in view.
-fn input_spans(input: &Input, width: usize) -> Vec<Span<'static>> {
+pub(crate) fn input_spans(input: &Input, width: usize) -> Vec<Span<'static>> {
     let chars: Vec<char> = input.value().chars().collect();
     let start = (input.cursor + 1).saturating_sub(width.max(1));
     let end = (start + width).min(chars.len());
@@ -1129,7 +1157,7 @@ fn input_spans(input: &Input, width: usize) -> Vec<Span<'static>> {
 }
 
 /// Shorten to `width` characters, marking the cut.
-fn clip(text: &str, width: usize) -> String {
+pub(crate) fn clip(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
@@ -1141,7 +1169,7 @@ fn clip(text: &str, width: usize) -> String {
 }
 
 /// Split text into rows of at most `width` characters.
-fn wrap_rows(text: &str, width: usize) -> Vec<&str> {
+pub(crate) fn wrap_rows(text: &str, width: usize) -> Vec<&str> {
     let width = width.max(1);
     let mut rows = Vec::new();
     for line in text.lines() {

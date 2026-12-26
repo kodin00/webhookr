@@ -388,6 +388,10 @@ impl ProjectForm {
             infisical: existing
                 .map(|project| project.infisical.clone())
                 .unwrap_or_default(),
+            // Set on the Workflow page; carried forward like `infisical`.
+            image_triggers: existing
+                .map(|project| project.image_triggers.clone())
+                .unwrap_or_default(),
         };
 
         project.validate()?;

@@ -48,11 +48,31 @@ impl WebOverride {
 pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
     let mut cfg = config::load_config()?;
     if let Some(p) = port {
+        if p != config::listen_port(&cfg.listen_addr)
+            && (cfg.registry.is_some() || cfg.cloudflare_tunnel.is_some())
+        {
+            eprintln!(
+                "webhookr: --port {p} differs from the configured {}, which the tunnel and the \
+                 registry use; they will not reach this process",
+                cfg.listen_addr
+            );
+        }
         cfg.listen_addr = replace_port(&cfg.listen_addr, p);
     }
     web_override.apply(&mut cfg.web);
     if cfg.web.enabled {
         cfg.web.validate(&cfg.listen_addr)?;
+    }
+    // Adding such a route is refused, but the password can be removed or the UI
+    // moved to a routed port afterwards. Webhooks keep working either way.
+    let exposed = crate::cloudflare::exposed_admin_routes(&cfg);
+    if cfg.web.enabled && !exposed.is_empty() {
+        eprintln!(
+            "webhookr: NOT starting the admin UI: {} would publish it without a password. \
+             Run 'webhookr web password' and restart, or remove the route",
+            exposed.join(", ")
+        );
+        cfg.web.enabled = false;
     }
     config::ensure_dirs()?;
 
@@ -79,10 +99,17 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
         if let Some(base) = config::admin_base_url(&cfg) {
             println!("  PUBLIC {base}");
         }
-        println!(
-            "  !! the admin UI has no login; protect it behind a reverse proxy with authentication"
-        );
+        if cfg.web.password_hash.is_empty() {
+            println!(
+                "  !! the admin UI has no login; run 'webhookr web password', or protect it \
+                 behind a reverse proxy with authentication"
+            );
+        }
     }
+
+    // Detached: neither loop may take the listeners down with it.
+    tokio::spawn(crate::cloudflare::background());
+    tokio::spawn(crate::registry::background());
 
     let app = webhook_router();
 
@@ -128,6 +155,7 @@ where
         .route("/healthz", get(healthz))
         .route("/webhook/{id}", post(webhook))
         .route("/hooks/{id}", post(webhook))
+        .route("/registry/events", post(crate::registry::events))
 }
 
 /// Keep the host portion of `addr` but swap in `port` (split at the last `:`).
