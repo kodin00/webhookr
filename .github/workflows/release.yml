@@ -6,46 +6,121 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# Two merges in a row must not swap the rolling release at the same time.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: build & publish
-    runs-on: ubuntu-latest
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # A binary needs at least the glibc it was built against. Building on the
+    # runner itself (24.04) made one that does not start on Debian 12, so build
+    # on the oldest release Docker still supports.
+    container: ubuntu:22.04
     steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends gcc libc6-dev curl ca-certificates
+
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build (x86_64)
-        run: cargo build --release --target x86_64-unknown-linux-gnu
+      - name: Build
+        run: cargo build --release
         env:
           # Baked in so `webhookr version` can say which build is running. The
           # release tag is a rolling `latest`, so it identifies nothing.
           WEBHOOKR_BUILD_SHA: ${{ github.sha }}
 
-      - name: Stage assets
+      - name: Stage binary
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/webhookr dist/webhookr-linux-x86_64
-          sed "s|__REPO__|${{ github.repository }}|g" install.sh > dist/install.sh
+          cp target/release/webhookr "dist/webhookr-linux-$ARCH"
+          "dist/webhookr-linux-$ARCH" --version
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: webhookr-linux-${{ matrix.arch }}
+          path: dist/webhookr-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish
+    # Waits for every build, so a release never lacks an architecture.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: webhookr-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Stage assets
+        run: |
+          set -euo pipefail
+          sed "s|__REPO__|$GITHUB_REPOSITORY|g" install.sh > dist/install.sh
           chmod +x dist/install.sh
           # The crate version and the commit, which together name this build.
           # `webhookr version` fetches this to decide whether it is current.
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          printf '%s %s\n' "$version" "${{ github.sha }}" > dist/VERSION
-          (cd dist && sha256sum webhookr-linux-x86_64 > SHA256SUMS)
+          printf '%s %s\n' "$version" "$GITHUB_SHA" > dist/VERSION
+          (cd dist && sha256sum webhookr-linux-x86_64 webhookr-linux-aarch64 > SHA256SUMS)
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          gh release create latest dist/* \
+          staging="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+          # Published complete under a throwaway tag first. The download links
+          # (releases/latest/download/...) follow whichever release is marked
+          # latest, so they switch here, and work throughout and after a failure
+          # in any later step.
+          gh release create "$staging" dist/* --latest \
             --title "webhookr v${version}" \
-            --notes "webhookr ${version}, built from $(git rev-parse --short HEAD)." \
+            --notes "webhookr ${version}, built from ${GITHUB_SHA::7}." \
             --target "$GITHUB_SHA"
+
+          # Then hand it the rolling tag.
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          # The tag can outlive its release when an earlier run was cut short.
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/latest" --silent 2>/dev/null || true
+          gh api "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$GITHUB_SHA" --silent
+          gh release edit "$staging" --tag latest --latest
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$staging" --silent
+
+          # Leftovers of runs that stopped halfway.
+          gh release list --limit 100 --json tagName \
+            --jq '.[].tagName | select(startswith("build-"))' |
+            while read -r tag; do
+              gh release delete "$tag" --yes --cleanup-tag
+            done
