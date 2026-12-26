@@ -693,6 +693,9 @@ impl ProjectConfig {
                 bail!("merge_sources branch names may not start with '-'");
             }
         }
+        for trigger in &self.image_triggers {
+            parse_image_trigger(trigger)?;
+        }
         // The database block drives pre-deploy backups and rollback restores.
         // A typo in `mode` would silently pick an arbitrary reading, and
         // `service` reaches the docker compose command line, so it gets the
@@ -1273,6 +1276,42 @@ pub struct DirectRecord {
     pub dynamic: bool,
 }
 
+/// Split an image trigger, `repo` or `repo:tag`, into its parts. The grammar is
+/// that of the registry API, so a trigger that could never match is an error
+/// instead of a push that silently does nothing.
+pub fn parse_image_trigger(raw: &str) -> Result<(&str, Option<&str>)> {
+    let (repo, tag) = match raw.rsplit_once(':') {
+        Some((repo, tag)) => (repo, Some(tag)),
+        None => (raw, None),
+    };
+    // Runs of lowercase letters and digits, joined by `.`, `_`, `__` or dashes.
+    let component = |part: &str| {
+        let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        part.starts_with(alnum)
+            && part.ends_with(alnum)
+            && part
+                .split(alnum)
+                .filter(|gap| !gap.is_empty())
+                .all(|gap| matches!(gap, "." | "_" | "__") || gap.chars().all(|c| c == '-'))
+    };
+    if repo.len() > 255 || !repo.split('/').all(component) {
+        bail!(
+            "image trigger {raw:?} must be an image name such as 'team/app' or 'team/app:main', \
+             in lowercase and without the registry address"
+        );
+    }
+    if let Some(tag) = tag {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if tag.len() > 128
+            || !tag.starts_with(word)
+            || !tag.chars().all(|c| word(c) || c == '.' || c == '-')
+        {
+            bail!("image trigger {raw:?} has an invalid tag");
+        }
+    }
+    Ok((repo, tag))
+}
+
 /// The installed Zot registry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RegistryConfig {
@@ -1288,6 +1327,43 @@ impl RegistryConfig {
     /// `host:port`, as used in image names.
     pub fn address(&self) -> String {
         format!("{}:{}", self.hostname, self.port)
+    }
+
+    /// Checks that need nothing but the values themselves.
+    pub fn validate(&self) -> Result<()> {
+        let label = |part: &str| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        if self.hostname.len() > 253
+            || self.hostname.split('.').count() < 2
+            || !self.hostname.split('.').all(label)
+        {
+            bail!("{:?} is not a valid hostname", self.hostname);
+        }
+        // Docker reads these as "no port", and projects may need them for a
+        // proxy of their own.
+        if self.port == 80 || self.port == 443 {
+            bail!("ports 80 and 443 stay free for your projects; choose another registry port");
+        }
+        // The registry does not run as root, and shares the host's network.
+        if self.port < 1024 {
+            bail!("the registry port must be 1024 or higher");
+        }
+        let email = self.acme_email.as_str();
+        if !email.is_empty()
+            && (email.starts_with('-')
+                || email.chars().any(|c| c.is_whitespace() || c.is_control())
+                || !email
+                    .split_once('@')
+                    .is_some_and(|(user, host)| !user.is_empty() && host.contains('.')))
+        {
+            bail!("{email:?} is not a valid email address");
+        }
+        Ok(())
     }
 }
 
@@ -2353,6 +2429,60 @@ mod tests {
             config.projects[0].effective_working_dir(),
             PathBuf::from("/srv/site")
         );
+    }
+
+    #[test]
+    fn image_triggers_follow_the_registry_grammar() {
+        use super::parse_image_trigger;
+        assert_eq!(parse_image_trigger("app").unwrap(), ("app", None));
+        assert_eq!(
+            parse_image_trigger("team/my-app.web:v1.2_rc-1").unwrap(),
+            ("team/my-app.web", Some("v1.2_rc-1"))
+        );
+        parse_image_trigger("a--b/c__d").unwrap();
+        for bad in [
+            "",
+            ":main",
+            "app:",
+            "App",
+            "/app",
+            "app/",
+            "a..b",
+            "a._b",
+            "app:.x",
+            "app:a b",
+            "registry.example.com:5443/app",
+            "registry.example.com:5443/app:main",
+        ] {
+            assert!(parse_image_trigger(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn registry_settings_are_validated() {
+        let registry = |hostname: &str, port, email: &str| super::RegistryConfig {
+            hostname: hostname.into(),
+            port,
+            acme_email: email.into(),
+            dynamic_dns: false,
+        };
+        registry("r.example.com", 5443, "").validate().unwrap();
+        registry("r.example.com", 5443, "ops@example.com")
+            .validate()
+            .unwrap();
+        for bad in [
+            registry("", 5443, ""),
+            registry("localhost", 5443, ""),
+            registry("-r.example.com", 5443, ""),
+            registry("r.example.com/x", 5443, ""),
+            registry("r.example.com", 443, ""),
+            registry("r.example.com", 80, ""),
+            registry("r.example.com", 0, ""),
+            registry("r.example.com", 5443, "ops"),
+            registry("r.example.com", 5443, "--server@example.com"),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
