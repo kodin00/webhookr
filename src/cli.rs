@@ -1687,8 +1687,7 @@ fn cmd_edit(
 fn cmd_remove(target: Option<String>, id: Option<String>, yes: bool) -> Result<()> {
     let style = Style::stdout();
     let id = resolve_id(target, id)?;
-    let mut cfg = config::load_config()?;
-    let p = cfg
+    let p = config::load_config()?
         .remove(&id)
         .context(format!("unknown project id: {id}"))?;
 
@@ -1702,7 +1701,11 @@ fn cmd_remove(target: Option<String>, id: Option<String>, yes: bool) -> Result<(
         }
     }
 
-    config::save_config(&cfg)?;
+    // Applied to a fresh copy: the prompt above may have been open for a while.
+    config::update_config(|cfg| {
+        cfg.remove(&id);
+        Ok(())
+    })?;
     // The stored deploy secrets go with the project. Best-effort: the config
     // is already saved, so a failed cleanup is a warning, not a failed
     // removal.

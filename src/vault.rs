@@ -42,6 +42,7 @@ fn key_path() -> PathBuf {
 /// Store (or replace) one credential.
 pub fn set(name: &str, value: &str) -> Result<()> {
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = crate::config::lock_across_processes(&vault_path());
     let mut entries = load()?;
     // A missing key with sealed entries present must not be papered over with
     // a fresh one: that would silently orphan every other credential.
@@ -73,6 +74,7 @@ pub fn get(name: &str) -> Result<Option<String>> {
 /// Forget one credential. `true` when it existed.
 pub fn remove(name: &str) -> Result<bool> {
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = crate::config::lock_across_processes(&vault_path());
     let mut entries = load()?;
     let existed = entries.remove(name).is_some();
     if existed {

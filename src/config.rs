@@ -16,6 +16,27 @@ use std::sync::Mutex;
 /// I/O, never across an `.await`.
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
+/// Hold off other webhookr processes while a file is read, changed and written
+/// back: the daemon, the CLI and the TUI all edit the same files. Taken on a
+/// file of its own, because the target is replaced by every write.
+///
+/// Best-effort. A filesystem without locks (some network mounts) must not make
+/// the config read-only, and then this is no worse than having no lock.
+pub(crate) fn lock_across_processes(target: &Path) -> Option<fs::File> {
+    let mut name = target.file_name()?.to_os_string();
+    name.push(".lock");
+    let path = target.with_file_name(name);
+    fs::create_dir_all(path.parent()?).ok()?;
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Directory that holds the config file.
 pub fn config_dir() -> PathBuf {
     if let Ok(p) = std::env::var("WEBHOOKR_CONFIG_DIR") {
@@ -1525,6 +1546,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str, owner_only: bool) -> Result<
 /// Persist config to disk. Takes [`CONFIG_LOCK`]; see [`save_config_inner`].
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_across_processes(&config_path());
     save_config_inner(cfg)
 }
 
@@ -1546,6 +1568,7 @@ fn save_config_inner(cfg: &AppConfig) -> Result<()> {
 /// free. `f` is synchronous by design: never hold this guard across an `.await`.
 pub fn update_config<T>(f: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_across_processes(&config_path());
     let mut cfg = load_config()?;
     let out = f(&mut cfg)?;
     save_config_inner(&cfg)?;
