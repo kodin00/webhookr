@@ -276,18 +276,12 @@ impl Draft {
             bail!("the registry needs a subdomain of its own");
         }
         let port = match self.registry_port.trim().parse::<u16>() {
-            Ok(80 | 443) => bail!("ports 80 and 443 stay free for your own apps; pick another"),
-            Ok(port) if port > 0 => port,
-            _ => bail!("the registry port must be between 1 and 65535"),
+            Ok(port) => port,
+            Err(_) => bail!("the registry port must be a number such as 5443"),
         };
+        crate::registry::check_port(port, cfg)?;
         let acme_email = self.registry_email.trim().to_string();
-        if !acme_email.is_empty()
-            && !acme_email
-                .split_once('@')
-                .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
-        {
-            bail!("that email address does not look right");
-        }
+        config::validate_acme_email(&acme_email)?;
         Ok(Some(InstallOptions {
             hostname,
             port,

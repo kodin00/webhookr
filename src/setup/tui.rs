@@ -818,10 +818,10 @@ impl Wizard {
                         return self.fail(Item::RegistryHost, error);
                     }
                     let port = self.registry_port.value().trim().parse().unwrap_or(0);
-                    if let Err(error) = super::check_registry_port(port, &self.config) {
+                    if let Err(error) = crate::registry::check_port(port, &self.config) {
                         return self.fail(Item::RegistryPort, sentence(&error.to_string()));
                     }
-                    if let Err(error) = super::check_email(self.email.value().trim()) {
+                    if let Err(error) = crate::config::validate_acme_email(self.email.value().trim()) {
                         return self.fail(Item::Email, error);
                     }
                 }

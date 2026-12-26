@@ -182,6 +182,7 @@ rotate` replaces the password.
   It is not behind Cloudflare's proxy, which would limit the size of uploads.
 - Its DNS record follows the server's IP address. Pass `--static-ip` if yours
   never changes.
+- Installing accepts the Let's Encrypt terms of service.
 - Certificates renew by themselves while `webhookr serve` runs. No port 80 is
   needed.
 - `webhookr registry status --check` shows its state and tries the public
@@ -194,6 +195,14 @@ rotate` replaces the password.
 webhookr registry trigger add --id my-app team/app:main   # one tag
 webhookr registry trigger add --id my-app team/app        # any tag
 ```
+
+- Such a deploy uses the project's primary branch settings and does not pull the
+  repository or back up the database.
+- The **Compose pull** and **Compose up** presets run the pushed image;
+  **Compose build** rebuilds from source instead.
+- A push while webhookr is stopped, or of an identical image, does not deploy.
+- Names without a digit (`latest`, `main`) are always kept. Of other tags, each
+  repository keeps the 30 newest and the 10 pulled most recently.
 
 The project's **Workflow** page in the web UI has a ready-made GitHub Actions
 workflow that builds the image, pushes it and deploys. It lists the repository

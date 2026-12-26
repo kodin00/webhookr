@@ -155,8 +155,8 @@ impl Plan {
             if !docker {
                 bail!("the registry needs Docker; install Docker as well");
             }
-            check_registry_port(registry.port, config)?;
-            check_email(&registry.acme_email)?;
+            crate::registry::check_port(registry.port, config)?;
+            config::validate_acme_email(&registry.acme_email)?;
         }
         for (i, (what, hostname)) in taken.iter().enumerate() {
             if let Some((other, _)) = taken[..i].iter().find(|(_, h)| h == hostname) {
@@ -272,37 +272,6 @@ pub fn check_password(password: &str) -> Result<()> {
 /// 24-hour `HH:MM`.
 pub fn check_time(time: &str) -> Result<()> {
     host::validate_reboot_time(time)
-}
-
-fn check_registry_port(port: u16, config: &AppConfig) -> Result<()> {
-    match port {
-        0 => bail!("enter a registry port, such as 5443"),
-        80 | 443 => bail!("port {port} is kept free for your own projects; pick another"),
-        WEB_PORT => bail!("port {port} is used by browser setup; pick another"),
-        _ => {}
-    }
-    for (what, address) in [
-        ("webhook listener", &config.listen_addr),
-        ("admin UI", &config.web.listen_addr),
-    ] {
-        if config::listen_port(address) == port {
-            bail!("port {port} is already used by the {what}; pick another");
-        }
-    }
-    Ok(())
-}
-
-fn check_email(email: &str) -> Result<()> {
-    let valid = email.is_empty()
-        || email.split_once('@').is_some_and(|(user, domain)| {
-            !user.is_empty()
-                && domain.contains('.')
-                && !email.chars().any(|c| c.is_whitespace() || c.is_control())
-        });
-    if !valid {
-        bail!("{email:?} is not an email address");
-    }
-    Ok(())
 }
 
 /// Adding a route replaces one with the same hostname, so a hostname that

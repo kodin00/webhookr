@@ -20,6 +20,7 @@ mod live;
 mod zot;
 
 pub use events::events;
+pub use install::check_port;
 
 use crate::config::{self, RegistryConfig};
 use crate::host::Log;
@@ -102,17 +103,6 @@ pub fn rotate_ci_password() -> Result<Credentials> {
 /// Stop the registry and remove its record. Images are kept unless `purge`.
 pub fn uninstall(purge: bool, log: Log) -> Result<()> {
     Installer::production().uninstall(purge, log)
-}
-
-/// Whether the registry port answers from the public internet. `Ok(false)`
-/// suggests a provider firewall or CGNAT. `Err` when this server cannot tell,
-/// with a sentence on how to check; see [`reachability`].
-pub fn reachable_from_outside() -> Result<bool> {
-    match reachability()? {
-        Reachability::Open(_) => Ok(true),
-        Reachability::Closed(_) => Ok(false),
-        Reachability::Unknown(detail) => bail!("{detail}"),
-    }
 }
 
 /// Try the registry on this server's public address. No third party is asked,

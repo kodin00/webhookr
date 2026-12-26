@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use super::{AdminPlan, CloudflarePlan, Event, Outcome, Plan, StepId};
 use crate::config::{self, Route};
 use crate::host::{self, Log};
-use crate::registry::{Credentials, InstallOptions};
+use crate::registry::{Credentials, InstallOptions, Reachability};
 use crate::{cloudflare, registry, state, web};
 
 const SERVICE: &str = "webhookr.service";
@@ -45,7 +45,7 @@ pub(super) trait Ops: Sync {
     fn install_registry(&self, options: &InstallOptions, log: Log) -> Result<Credentials>;
     fn restart_service(&self, log: Log) -> Result<Restart>;
     fn reboot_required(&self) -> bool;
-    fn registry_reachable(&self) -> Result<bool>;
+    fn registry_reachability(&self) -> Result<Reachability>;
     /// Whether webhookr answers on this public hostname, waiting a little.
     fn answers(&self, hostname: &str) -> bool;
 }
@@ -253,12 +253,10 @@ fn finish(ops: &dyn Ops, plan: &Plan, finished: &[StepId], outcome: &mut Outcome
     if did(StepId::Registry) {
         if let Some(options) = &plan.registry {
             let port = options.port;
-            notes.push(match ops.registry_reachable() {
-                Ok(true) => format!(
-                    "If pushes from CI time out, open TCP port {port} in your server provider's firewall."
-                ),
-                Ok(false) => format!(
-                    "The registry did not answer from outside. Open TCP port {port} in your server provider's firewall. Without a public IPv4 address, only this server can use it."
+            notes.push(match ops.registry_reachability() {
+                Ok(seen) => format!(
+                    "{} If pushes from CI time out, open TCP port {port} in your server provider's firewall.",
+                    seen.detail()
                 ),
                 Err(error) => format!(
                     "Could not check the registry from outside ({error:#}). Make sure TCP port {port} is open in your server provider's firewall."
@@ -385,8 +383,8 @@ impl Ops for System {
         host::inspect().reboot_required
     }
 
-    fn registry_reachable(&self) -> Result<bool> {
-        registry::reachable_from_outside()
+    fn registry_reachability(&self) -> Result<Reachability> {
+        registry::reachability()
     }
 
     fn answers(&self, hostname: &str) -> bool {

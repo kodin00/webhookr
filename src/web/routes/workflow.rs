@@ -374,6 +374,19 @@ fn page(
             }
         }
 
+        // The endpoint always pulls the repository first.
+        @if !workflow.deploys_on_push() && project.repository.trim().is_empty()
+            && !std::path::Path::new(&project.path).join(".git").exists() {
+            p class="alert alert-warn" {
+                "The project directory is not a Git checkout, so calling the endpoint fails. "
+                @if workflow.registry.is_some() {
+                    "Set the image that deploys it at the bottom of this page."
+                } @else {
+                    "Set its repository first."
+                }
+            }
+        }
+
         section class="card" {
             h2 { "1. Add these secrets in GitHub" }
             p class="hint" {
@@ -557,39 +570,14 @@ pub struct TriggersForm {
 /// The images typed into the form, as `repo` or `repo:tag`. The registry's own
 /// address in front is dropped, since that is how image names are copied.
 fn parse_triggers(input: &str, registry: Option<&RegistryConfig>) -> Result<Vec<String>> {
-    let address = registry.map(|r| format!("{}/", r.address()));
     let mut out: Vec<String> = Vec::new();
     for item in input
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|item| !item.is_empty())
     {
-        let name = address
-            .as_deref()
-            .and_then(|address| item.strip_prefix(address))
-            .unwrap_or(item);
-        let (repo, tag) = split_tag(name);
-        let valid_repo = !repo.is_empty()
-            && repo.split('/').all(|part| {
-                part.split(['.', '_', '-']).all(|word| {
-                    word.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                }) && part.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    && part.ends_with(|c: char| c.is_ascii_alphanumeric())
-            });
-        let valid_tag = tag.is_none_or(|tag| {
-            (1..=128).contains(&tag.len())
-                && !tag.starts_with(['.', '-'])
-                && tag
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        });
-        if !valid_repo || !valid_tag {
-            bail!(
-                "'{item}' is not an image in this registry; write it like my-app or my-app:latest"
-            );
-        }
-        if !out.iter().any(|seen| seen == name) {
-            out.push(name.to_string());
+        let trigger = crate::registry::normalize_trigger(item, registry)?;
+        if !out.contains(&trigger) {
+            out.push(trigger);
         }
     }
     Ok(out)

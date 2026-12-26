@@ -456,6 +456,7 @@ docker login registry.example.com:5443 -u ci</code></pre>
         <ul>
           <li>Open the registry's TCP port (5443, or <code>--port</code>) in your provider's firewall. It is not behind Cloudflare's proxy, which would limit the size of uploads.</li>
           <li>Its DNS record follows the server's IP address. Pass <code>--static-ip</code> if yours never changes.</li>
+          <li>Installing accepts the Let's Encrypt terms of service.</li>
           <li>Certificates renew by themselves while <code>webhookr serve</code> runs. No port 80 is needed.</li>
           <li><code>webhookr registry status --check</code> shows its state and tries the public address. <code>webhookr registry uninstall</code> removes it and keeps the images unless you add <code>--purge</code>.</li>
         </ul>
@@ -463,6 +464,12 @@ docker login registry.example.com:5443 -u ci</code></pre>
         <h3>Deploy when an image is pushed</h3>
 <pre data-lang="sh"><code>webhookr registry trigger add --id my-app team/app:main   # one tag
 webhookr registry trigger add --id my-app team/app        # any tag</code></pre>
+        <ul>
+          <li>Such a deploy uses the project's primary branch settings and does not pull the repository or back up the database.</li>
+          <li>The <strong>Compose pull</strong> and <strong>Compose up</strong> presets run the pushed image; <strong>Compose build</strong> rebuilds from source instead.</li>
+          <li>A push while webhookr is stopped, or of an identical image, does not deploy.</li>
+          <li>Names without a digit (<code>latest</code>, <code>main</code>) are always kept. Of other tags, each repository keeps the 30 newest and the 10 pulled most recently.</li>
+        </ul>
         <p>The project's <strong>Workflow</strong> page in the web UI has a ready-made GitHub Actions workflow that builds the image, pushes it and deploys. It lists the repository secrets to add. If you deploy this way, remove the project's GitHub push webhook, or every push deploys twice.</p>
       </section>
 

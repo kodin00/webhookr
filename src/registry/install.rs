@@ -52,6 +52,16 @@ impl System for RealSystem {
         crate::cloudflare::set_direct_record(hostname, dynamic, force)
     }
     fn remove_record(&self, hostname: &str) -> Result<()> {
+        // An install that stopped before the record was made, or a connection
+        // removed since, leaves nothing to undo.
+        let known = config::load_config()?.cloudflare_tunnel.is_some_and(|t| {
+            t.direct_records
+                .iter()
+                .any(|r| r.hostname.eq_ignore_ascii_case(hostname))
+        });
+        if !known {
+            return Ok(());
+        }
         crate::cloudflare::remove_direct_record(hostname)
     }
     fn public_ip(&self) -> Result<Ipv4Addr> {
@@ -934,6 +944,13 @@ fn check_options(options: &InstallOptions, cfg: &AppConfig) -> Result<()> {
             route.service
         );
     }
+    check_port(options.port, cfg)
+}
+
+/// A port the registry may have, as far as the settings tell. Whether another
+/// program holds it shows at install.
+pub fn check_port(port: u16, cfg: &AppConfig) -> Result<()> {
+    config::validate_registry_port(port)?;
     let reserved = [
         (
             config::listen_port(&cfg.listen_addr),
@@ -942,7 +959,7 @@ fn check_options(options: &InstallOptions, cfg: &AppConfig) -> Result<()> {
         (config::listen_port(&cfg.web.listen_addr), "the admin UI"),
         (crate::setup::WEB_PORT, "browser setup"),
     ];
-    if let Some((port, owner)) = reserved.iter().find(|(port, _)| *port == options.port) {
+    if let Some((port, owner)) = reserved.iter().find(|(reserved, _)| *reserved == port) {
         bail!("port {port} belongs to {owner}; choose another one");
     }
     Ok(())

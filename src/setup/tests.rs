@@ -167,9 +167,9 @@ impl Ops for Fake {
     fn reboot_required(&self) -> bool {
         true
     }
-    fn registry_reachable(&self) -> Result<bool> {
+    fn registry_reachability(&self) -> Result<crate::registry::Reachability> {
         self.call("reachable")?;
-        Ok(false)
+        Ok(crate::registry::Reachability::Closed("No answer on 203.0.113.7.".into()))
     }
     fn answers(&self, hostname: &str) -> bool {
         self.call(format!("answers {hostname}")).is_ok()

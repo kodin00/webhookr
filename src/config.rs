@@ -1334,6 +1334,33 @@ pub fn parse_image_trigger(raw: &str) -> Result<(&str, Option<&str>)> {
     Ok((repo, tag))
 }
 
+pub fn validate_registry_port(port: u16) -> Result<()> {
+    // Docker reads these as "no port", and projects may need them for a proxy
+    // of their own.
+    if port == 80 || port == 443 {
+        bail!("ports 80 and 443 stay free for your projects; choose another registry port");
+    }
+    // The registry does not run as root, and shares the host's network.
+    if port < 1024 {
+        bail!("the registry port must be 1024 or higher");
+    }
+    Ok(())
+}
+
+/// Contact address for the certificate account; empty means none.
+pub fn validate_acme_email(email: &str) -> Result<()> {
+    let valid = email.is_empty()
+        || (!email.starts_with('-')
+            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+            && email
+                .split_once('@')
+                .is_some_and(|(user, host)| !user.is_empty() && host.contains('.')));
+    if !valid {
+        bail!("{email:?} is not a valid email address");
+    }
+    Ok(())
+}
+
 /// The installed Zot registry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RegistryConfig {
@@ -1366,25 +1393,8 @@ impl RegistryConfig {
         {
             bail!("{:?} is not a valid hostname", self.hostname);
         }
-        // Docker reads these as "no port", and projects may need them for a
-        // proxy of their own.
-        if self.port == 80 || self.port == 443 {
-            bail!("ports 80 and 443 stay free for your projects; choose another registry port");
-        }
-        // The registry does not run as root, and shares the host's network.
-        if self.port < 1024 {
-            bail!("the registry port must be 1024 or higher");
-        }
-        let email = self.acme_email.as_str();
-        if !email.is_empty()
-            && (email.starts_with('-')
-                || email.chars().any(|c| c.is_whitespace() || c.is_control())
-                || !email
-                    .split_once('@')
-                    .is_some_and(|(user, host)| !user.is_empty() && host.contains('.')))
-        {
-            bail!("{email:?} is not a valid email address");
-        }
+        validate_registry_port(self.port)?;
+        validate_acme_email(&self.acme_email)?;
         Ok(())
     }
 }
