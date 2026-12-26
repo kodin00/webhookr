@@ -8,9 +8,11 @@
 //! It reads and writes the shared [`config`] file directly, so changes made
 //! here are picked up by the daemon on the next webhook.
 //!
-//! This file holds the state and the key handling; [`render`] draws it.
+//! This file holds the state and the key handling; [`render`] draws it. The
+//! setup wizard ([`crate::setup::tui`]) shares the text input and widgets.
 
-mod render;
+mod domains;
+pub(crate) mod render;
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,7 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -40,7 +42,7 @@ use crate::util;
 /// works directly on the home screen, and Enter opens this list.
 ///
 /// The first [`PROJECT_ACTIONS`] act on the selected project.
-const ACTIONS: [(char, &str, &str); 12] = [
+const ACTIONS: [(char, &str, &str); 13] = [
     ('u', "Pull & deploy", "Pull the branch, then run the deploy"),
     ('r', "Redeploy", "Run the deploy again without pulling"),
     ('l', "View log", "Output of the latest run, live while it runs"),
@@ -49,6 +51,7 @@ const ACTIONS: [(char, &str, &str); 12] = [
     ('e', "Edit project", "Source, deployment and trigger settings"),
     ('d', "Remove project", "Delete the webhook route"),
     ('a', "Add project", "Register a checkout and deploy command"),
+    ('t', "Domains", "Subdomain routes, tunnel and registry status"),
     ('w', "Server settings", "Web UI, ports and public domain"),
     ('c', "Clear cache", "Free disk space: Docker cache, old run logs"),
     ('v', "Update webhookr", "Install the published build if it is newer"),
@@ -58,6 +61,9 @@ const PROJECT_ACTIONS: usize = 7;
 
 /// Runs kept per project for the history strip.
 const HISTORY_RUNS: usize = 24;
+
+/// Loop turns between looking for config changes made elsewhere: about a second.
+const CONFIG_REFRESH_TICKS: usize = 8;
 
 /// How much of a run's log to load: enough to scroll back through a build,
 /// without re-reading megabytes on every tick while one is running.
@@ -136,6 +142,8 @@ enum Screen {
     ServerSettings(ServerSettings),
     Log(LogView),
     Working(Task),
+    /// Subdomain routes, tunnel and registry.
+    Domains(domains::Domains),
 }
 
 /// What a [`Screen::Confirm`] is asking about.
@@ -281,6 +289,8 @@ fn group_step(group: usize) -> Step {
 /// from the name on add, and immutable on edit.
 struct Wizard {
     editing: Option<usize>,
+    /// The project as it was when editing began, to tell what was changed.
+    original: Option<ProjectConfig>,
     step: Step,
     /// Highlighted row of the review step.
     review: usize,
@@ -313,6 +323,7 @@ impl Wizard {
     fn new_add() -> Self {
         Self {
             editing: None,
+            original: None,
             step: Step::Name,
             review: REVIEW_SAVE,
             from_review: false,
@@ -341,6 +352,7 @@ impl Wizard {
     fn new_edit(p: &ProjectConfig, index: usize) -> Self {
         Self {
             editing: Some(index),
+            original: Some(p.clone()),
             step: Step::Confirm,
             review: 0,
             from_review: false,
@@ -366,6 +378,29 @@ impl Wizard {
         }
     }
 
+    /// `project` with the form's fields filled in; everything the form does
+    /// not show (tokens, database, extra branches, ...) stays as it was.
+    fn apply_to(&self, mut project: ProjectConfig) -> ProjectConfig {
+        let text = |input: &Input| input.value().trim().to_string();
+        project.name = text(&self.name);
+        project.path = text(&self.path);
+        project.repository = text(&self.repository);
+        project.branch = text(&self.branch);
+        project.working_dir = text(&self.working_dir);
+        project.deploy_preset = PRESETS[self.preset].0.to_string();
+        project.command = text(&self.command);
+        project.compose_file = text(&self.compose_file);
+        project.compose_profiles = parse_profiles(self.compose_profiles.value());
+        project.verify_mode = ["github", "token"][self.verify].to_string();
+        project.trigger_events = [(self.trigger_push, "push"), (self.trigger_merge, "merge")]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, event)| event.to_string())
+            .collect();
+        project.merge_sources = parse_profiles(self.merge_sources.value());
+        project
+    }
+
     /// Return to the review once the row opened from it is done, however it
     /// was left (`from` is the row the key arrived on).
     fn settle(&mut self, from: usize) {
@@ -385,6 +420,8 @@ struct ServerSettings {
     web_addr: Input,
     listen_addr: Input,
     domain: Input,
+    /// Whether the web UI asks for a password.
+    web_password: bool,
     error: Option<String>,
 }
 
@@ -396,6 +433,7 @@ impl ServerSettings {
             web_addr: Input::new(&config.web.listen_addr),
             listen_addr: Input::new(&config.listen_addr),
             domain: Input::new(config.domain.as_deref().unwrap_or("")),
+            web_password: !config.web.password_hash.is_empty(),
             error: None,
         }
     }
@@ -403,21 +441,29 @@ impl ServerSettings {
 
 // ----- text input --------------------------------------------------------
 
-struct Input {
+pub(crate) struct Input {
     buf: String,
     cursor: usize,
 }
 
 impl Input {
-    fn new(s: &str) -> Self {
+    pub(crate) fn new(s: &str) -> Self {
         Self {
             buf: s.to_string(),
             cursor: s.chars().count(),
         }
     }
 
-    fn value(&self) -> &str {
+    pub(crate) fn value(&self) -> &str {
         &self.buf
+    }
+
+    /// The same field with its text hidden, for drawing a secret.
+    pub(crate) fn masked(&self) -> Self {
+        Self {
+            buf: "•".repeat(self.buf.chars().count()),
+            cursor: self.cursor,
+        }
     }
 
     fn insert(&mut self, c: char) {
@@ -649,6 +695,12 @@ impl App {
     fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
         self.refresh_runs();
+        // Only where nothing holds a project index or a half-made edit.
+        if matches!(self.screen, Screen::Home | Screen::Domains(_))
+            && self.ticks.is_multiple_of(CONFIG_REFRESH_TICKS)
+        {
+            self.reload_config();
+        }
         match std::mem::replace(&mut self.screen, Screen::Home) {
             Screen::Working(task) => {
                 self.screen = match task.output.try_recv() {
@@ -666,8 +718,36 @@ impl App {
                 self.refresh_log(&mut view);
                 self.screen = Screen::Log(view);
             }
+            Screen::Domains(mut domains) => {
+                if domains.tick() {
+                    self.reload_config();
+                }
+                self.screen = Screen::Domains(domains);
+            }
             other => self.screen = other,
         }
+    }
+
+    /// Take over what the daemon, the CLI or the web UI wrote since, keeping
+    /// the same project selected.
+    fn reload_config(&mut self) {
+        // A file that does not parse right now is being edited by hand; the
+        // last good copy stays on screen.
+        let Ok(config) = config::load_config() else {
+            return;
+        };
+        let selected = self
+            .selected_index()
+            .map(|index| self.config.projects[index].id.clone());
+        self.config = config;
+        let index = selected
+            .and_then(|id| self.project_index(&id))
+            .or(self.selected_index());
+        self.list_state.select(index);
+    }
+
+    fn project_index(&self, id: &str) -> Option<usize> {
+        self.config.projects.iter().position(|p| p.id == id)
     }
 
     /// Reload run history, grouped per project.
@@ -721,6 +801,7 @@ impl App {
             Screen::Log(view) => self.handle_log(key, view),
             // Nothing to press while the child process works; Ctrl-C still quits.
             Screen::Working(task) => self.screen = Screen::Working(task),
+            Screen::Domains(domains) => self.handle_domains(key, domains),
         }
         Ok(false)
     }
@@ -774,6 +855,7 @@ impl App {
         match key {
             'q' => return true,
             'a' => self.screen = Screen::Wizard(Wizard::new_add()),
+            't' => self.screen = Screen::Domains(domains::Domains::new()),
             'w' => self.screen = Screen::ServerSettings(ServerSettings::new(&self.config, 0)),
             'c' => self.screen = Screen::ConfirmClearCache { all_images: false },
             'v' => self.start_task("Update webhookr", &["update"]),
@@ -936,8 +1018,15 @@ impl App {
                 self.launch(index, &["rollback", &id, "--to", &run_id, db_flag]);
             }
             Ask::Remove => {
-                self.config.remove(&id);
-                config::save_config(&self.config)?;
+                let removed = config::update_config(|config| {
+                    config.remove(&id);
+                    Ok(())
+                });
+                self.reload_config();
+                if let Err(error) = removed {
+                    self.last_msg = Some(format!("Could not remove {id}: {error:#}"));
+                    return Ok(());
+                }
                 // The stored deploy secrets go with the project; the config is
                 // already saved, so a failed cleanup is reported, not fatal.
                 let cleanup = crate::secrets::update(|store| {
@@ -950,12 +1039,21 @@ impl App {
                         format!("Removed {id}, but not its stored secrets: {error:#}")
                     }
                 });
-                self.list_state.select(self.selected_index());
             }
             Ask::RotateSecret => {
-                self.config.projects[index].secret = util::generate_secret();
-                config::save_config(&self.config)?;
-                self.screen = Screen::Key { index };
+                let rotated = config::update_config(|config| {
+                    let project = config.get_mut(&id).context("it was removed meanwhile")?;
+                    project.secret = util::generate_secret();
+                    Ok(())
+                });
+                self.reload_config();
+                match (rotated, self.project_index(&id)) {
+                    (Ok(()), Some(index)) => self.screen = Screen::Key { index },
+                    (Err(error), _) => {
+                        self.last_msg = Some(format!("Could not rotate the secret: {error:#}"));
+                    }
+                    (Ok(()), None) => {}
+                }
             }
         }
         Ok(())
@@ -1278,119 +1376,12 @@ impl App {
                     return Ok(());
                 }
                 KeyCode::Enter | KeyCode::Char('s') => {
-                    let name = w.name.value().trim().to_string();
-                    let id = match w.editing {
-                        Some(i) => self.config.projects[i].id.clone(),
-                        None => slugify(&name),
-                    };
-                    let verify_mode = if w.verify == 0 {
-                        "github".to_string()
-                    } else {
-                        "token".to_string()
-                    };
-                    // The TUI wizard has no token field, and no commit-status
-                    // fields; carry forward whatever is already stored so
-                    // editing here never wipes what was set in the web UI.
-                    let stored = self.config.get(&id).cloned();
-                    let git_token = stored
-                        .as_ref()
-                        .map(|existing| existing.git_token.clone())
-                        .unwrap_or_default();
-                    let github_key_id = stored
-                        .as_ref()
-                        .map(|existing| existing.github_key_id.clone())
-                        .unwrap_or_default();
-                    let (status_reports, status_token, status_context) = stored
-                        .as_ref()
-                        .map(|existing| {
-                            (
-                                existing.status_reports,
-                                existing.status_token.clone(),
-                                existing.status_context.clone(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    // The wizard has no database fields; carry forward the
-                    // stored block so editing here never silently turns
-                    // backups off.
-                    let database = stored
-                        .as_ref()
-                        .map(|existing| existing.database.clone())
-                        .unwrap_or_default();
-                    let (env_file, compose_project, branches) = stored
-                        .as_ref()
-                        .map(|existing| {
-                            (
-                                existing.env_file.clone(),
-                                existing.compose_project.clone(),
-                                existing.branches.clone(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    // The Infisical source is managed through `webhookr
-                    // secrets source` and the web UI, not the wizard: carry
-                    // the stored one forward like the other non-wizard fields.
-                    let infisical = stored
-                        .as_ref()
-                        .map(|existing| existing.infisical.clone())
-                        .unwrap_or_default();
-                    let image_triggers = stored
-                        .as_ref()
-                        .map(|existing| existing.image_triggers.clone())
-                        .unwrap_or_default();
-                    let working_dir = w.working_dir.value().trim().to_string();
-                    let project_id = id.clone();
-                    let project = ProjectConfig {
-                        id,
-                        working_dir,
-                        name,
-                        git_token,
-                        github_key_id,
-                        status_reports,
-                        status_token,
-                        status_context,
-                        trigger_events: {
-                            let mut events = Vec::new();
-                            if w.trigger_push {
-                                events.push("push".to_string());
-                            }
-                            if w.trigger_merge {
-                                events.push("merge".to_string());
-                            }
-                            events
-                        },
-                        merge_sources: parse_profiles(w.merge_sources.value()),
-                        path: w.path.value().trim().to_string(),
-                        branch: w.branch.value().trim().to_string(),
-                        command: w.command.value().trim().to_string(),
-                        secret: w.secret.clone(),
-                        verify_mode,
-                        repository: w.repository.value().trim().to_string(),
-                        deploy_preset: PRESETS[w.preset].0.to_string(),
-                        compose_file: w.compose_file.value().trim().to_string(),
-                        compose_profiles: parse_profiles(w.compose_profiles.value()),
-                        database,
-                        // Not wizard fields: carry the stored values forward so
-                        // editing here never drops them (manage with `webhookr
-                        // edit` / `webhookr branch`, or the web UI).
-                        env_file,
-                        compose_project,
-                        branches,
-                        infisical,
-                        image_triggers,
-                    };
-                    match project.validate() {
-                        Ok(()) => {
-                            self.config.upsert(project);
-                            config::save_config(&self.config)?;
-                            if w.editing.is_some() {
+                    match save_project(&w) {
+                        Ok(id) => {
+                            self.reload_config();
+                            if w.original.is_some() {
                                 self.last_msg = Some("Project saved".to_string());
-                            } else if let Some(index) = self
-                                .config
-                                .projects
-                                .iter()
-                                .position(|p| p.id == project_id)
-                            {
+                            } else if let Some(index) = self.project_index(&id) {
                                 self.list_state.select(Some(index));
                                 // The next step is pasting these into GitHub.
                                 self.last_msg = Some("Project added".to_string());
@@ -1530,12 +1521,25 @@ impl App {
             || listen_addr != self.config.listen_addr;
         let domain_changed = domain != self.config.domain;
 
-        let mut next_config = self.config.clone();
-        next_config.web = next_web;
-        next_config.listen_addr = listen_addr;
-        next_config.domain = domain;
-        config::save_config(&next_config)?;
-        self.config = next_config;
+        // Only what was changed here: the file may hold newer values for the
+        // rest, such as a domain the setup wizard just set.
+        let before = &self.config;
+        config::update_config(|config| {
+            if next_web.enabled != before.web.enabled {
+                config.web.enabled = next_web.enabled;
+            }
+            if next_web.listen_addr != before.web.listen_addr {
+                config.web.listen_addr = next_web.listen_addr;
+            }
+            if listen_addr != before.listen_addr {
+                config.listen_addr = listen_addr;
+            }
+            if domain_changed {
+                config.domain = domain;
+            }
+            config.web.validate(&config.listen_addr)
+        })?;
+        self.reload_config();
 
         Ok(match (listener_changed, domain_changed) {
             (true, true) => {
@@ -1552,6 +1556,66 @@ impl App {
 }
 
 // ----- free helpers ------------------------------------------------------
+
+/// Write the project form to the config file; returns the project's id.
+///
+/// Only the fields that were changed in the form are written, onto the project
+/// as it is stored now: this screen's copy may be minutes old, and the web UI,
+/// the CLI or the daemon may have changed the rest since.
+fn save_project(w: &Wizard) -> Result<String> {
+    let Some(before) = &w.original else {
+        let project = w.apply_to(ProjectConfig::new(
+            slugify(w.name.value()),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            w.secret.clone(),
+            String::new(),
+        ));
+        project.validate()?;
+        let id = project.id.clone();
+        config::update_config(|config| {
+            // Saving would replace the other project, secret and all.
+            if config.get(&id).is_some() {
+                bail!("A project with the id {id} already exists; pick another name");
+            }
+            config.upsert(project);
+            Ok(())
+        })?;
+        return Ok(id);
+    };
+
+    let after = w.apply_to(before.clone());
+    config::update_config(|config| {
+        let project = config
+            .get_mut(&before.id)
+            .context("This project was removed meanwhile")?;
+        macro_rules! take_changed {
+            ($($field:ident),+) => {
+                $(if after.$field != before.$field {
+                    project.$field.clone_from(&after.$field);
+                })+
+            };
+        }
+        take_changed!(
+            name,
+            path,
+            repository,
+            branch,
+            working_dir,
+            deploy_preset,
+            command,
+            compose_file,
+            compose_profiles,
+            verify_mode,
+            trigger_events,
+            merge_sources
+        );
+        project.validate()
+    })?;
+    Ok(before.id.clone())
+}
 
 /// The part of a run's log the TUI shows.
 fn read_log(run_id: &str) -> String {
@@ -1638,7 +1702,7 @@ fn compute_workdir_value(project_path: &str, chosen: &Path) -> String {
     chosen.to_string_lossy().into_owned()
 }
 
-fn edit_input(key: KeyCode, input: &mut Input) {
+pub(crate) fn edit_input(key: KeyCode, input: &mut Input) {
     match key {
         KeyCode::Char(c) => input.insert(c),
         KeyCode::Backspace => input.backspace(),
