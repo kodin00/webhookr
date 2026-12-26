@@ -512,6 +512,12 @@ pub enum WebAction {
         /// Port number (e.g. 9005) or host:port (e.g. 0.0.0.0:9005)
         port: String,
     },
+    /// Set the admin UI password (asked for, or read from stdin when piped)
+    Password {
+        /// Remove the password instead, going back to no login
+        #[arg(long)]
+        clear: bool,
+    },
     /// Turn the admin UI off
     Disable,
     /// Show admin UI status and URLs
@@ -2331,6 +2337,29 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 style.dim("restart 'webhookr serve' to apply the new port")
             );
         }
+        WebAction::Password { clear: true } => {
+            crate::web::auth::clear_password(None)?;
+            println!(
+                "{} admin UI password removed; the UI has no login now",
+                style.ok_tag()
+            );
+        }
+        WebAction::Password { clear: false } => {
+            let password = if io::stdin().is_terminal() {
+                let password = prompt_hidden("new password: ")?;
+                if prompt_hidden("repeat it: ")? != password {
+                    bail!("the passwords do not match");
+                }
+                password
+            } else {
+                read_stdin_value()?
+            };
+            crate::web::auth::set_password(&password, None)?;
+            println!(
+                "{} admin UI password set; everyone signed in has to sign in again",
+                style.ok_tag()
+            );
+        }
         WebAction::Disable => {
             config::update_config(|cfg| {
                 cfg.web.enabled = false;
@@ -2469,6 +2498,48 @@ fn read_stdin_value() -> Result<String> {
         .read_to_string(&mut buf)
         .context("could not read the value from stdin")?;
     Ok(strip_one_trailing_newline(&buf))
+}
+
+/// Ask for a value on the terminal without showing it.
+fn prompt_hidden(label: &str) -> Result<String> {
+    use crossterm::{
+        event::{read, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal,
+    };
+
+    // Restores the terminal on every way out, including an error or a panic.
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+            eprintln!();
+        }
+    }
+
+    // stderr, so the prompt still shows when stdout is redirected.
+    eprint!("{label}");
+    io::stderr().flush()?;
+    terminal::enable_raw_mode().context("could not hide the input")?;
+    let _raw = Raw;
+    let mut value = String::new();
+    loop {
+        let Event::Key(key) = read()? else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter => return Ok(value),
+            KeyCode::Char('c' | 'd') if control => bail!("cancelled"),
+            KeyCode::Char('u') if control => value.clear(),
+            KeyCode::Char(_) if control => {}
+            KeyCode::Char(c) => value.push(c),
+            KeyCode::Backspace => {
+                value.pop();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Drop exactly one terminator: `\r\n` when that is the ending, else a bare
@@ -3744,6 +3815,23 @@ mod tests {
             panic!("expected web port with host");
         };
         assert_eq!(port, "0.0.0.0:9005");
+    }
+
+    #[test]
+    fn web_password_takes_no_value_on_the_command_line() {
+        for (args, expected) in [
+            (vec!["webhookr", "web", "password"], false),
+            (vec!["webhookr", "web", "password", "--clear"], true),
+        ] {
+            let Commands::Web {
+                action: WebAction::Password { clear },
+            } = parse(&args)
+            else {
+                panic!("expected web password");
+            };
+            assert_eq!(clear, expected);
+        }
+        assert!(Cli::try_parse_from(["webhookr", "web", "password", "hunter2"]).is_err());
     }
 
     #[test]

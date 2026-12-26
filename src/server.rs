@@ -79,9 +79,12 @@ pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
         if let Some(base) = config::admin_base_url(&cfg) {
             println!("  PUBLIC {base}");
         }
-        println!(
-            "  !! the admin UI has no login; protect it behind a reverse proxy with authentication"
-        );
+        if cfg.web.password_hash.is_empty() {
+            println!(
+                "  !! the admin UI has no login; run 'webhookr web password', or protect it \
+                 behind a reverse proxy with authentication"
+            );
+        }
     }
 
     // Detached: neither loop may take the listeners down with it.
