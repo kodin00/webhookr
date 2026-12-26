@@ -166,6 +166,8 @@ struct Throttle {
 }
 
 const FREE_ATTEMPTS: u32 = 5;
+/// For everyone behind one address on the local network together.
+const SHARED_ATTEMPTS: u32 = 100;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 const MAX_CLIENTS: usize = 10_000;
@@ -173,7 +175,12 @@ const MAX_CLIENTS: usize = 10_000;
 impl Throttle {
     /// Count an attempt before it is checked. Counting afterwards would let a
     /// burst of parallel requests all in before the first one failed.
-    fn begin(&mut self, client: &str, now: Instant) -> std::result::Result<(), Duration> {
+    fn begin(
+        &mut self,
+        client: &str,
+        free: u32,
+        now: Instant,
+    ) -> std::result::Result<(), Duration> {
         self.clients
             .retain(|_, seen| now.duration_since(seen.last) < FORGET_AFTER);
         if self.clients.len() >= MAX_CLIENTS && !self.clients.contains_key(client) {
@@ -196,8 +203,8 @@ impl Throttle {
         }
         seen.last = now;
         seen.failures += 1;
-        if seen.failures >= FREE_ATTEMPTS {
-            let wait = Duration::from_secs(1 << (seen.failures - FREE_ATTEMPTS + 1).min(6));
+        if seen.failures >= free {
+            let wait = Duration::from_secs(1 << (seen.failures - free + 1).min(6));
             seen.blocked_until = Some(now + wait.min(MAX_WAIT));
         }
         Ok(())
@@ -212,6 +219,10 @@ impl Throttle {
 struct Client {
     key: String,
     known: bool,
+    /// The neighbour whose word `key` rests on. It is either a proxy or
+    /// somebody making up addresses, so its attempts are also counted together.
+    /// Not used for this machine itself, which includes the tunnel.
+    via: Option<String>,
 }
 
 /// Why a password was not accepted.
@@ -324,9 +335,18 @@ impl Auth {
         password: String,
         hash: &str,
     ) -> std::result::Result<(), Refused> {
-        lock(&self.throttle)
-            .begin(&client.key, Instant::now())
-            .map_err(Refused::Wait)?;
+        {
+            let mut throttle = lock(&self.throttle);
+            let now = Instant::now();
+            if let Some(via) = &client.via {
+                throttle
+                    .begin(via, SHARED_ATTEMPTS, now)
+                    .map_err(Refused::Wait)?;
+            }
+            throttle
+                .begin(&client.key, FREE_ATTEMPTS, now)
+                .map_err(Refused::Wait)?;
+        }
         let lane = if client.known {
             &self.known
         } else {
@@ -343,7 +363,11 @@ impl Auth {
         if !correct {
             return Err(Refused::Wrong);
         }
-        lock(&self.throttle).succeeded(&client.key);
+        let mut throttle = lock(&self.throttle);
+        throttle.succeeded(&client.key);
+        if let Some(via) = &client.via {
+            throttle.succeeded(via);
+        }
         Ok(())
     }
 
@@ -423,10 +447,15 @@ impl Origin {
             Some(id) => Client {
                 key: format!("known {id}"),
                 known: true,
+                via: None,
             },
             None => Client {
                 key: self.address(),
                 known: false,
+                via: self
+                    .peer
+                    .filter(|ip| !ip.is_loopback() && self.headers.contains_key("x-forwarded-for"))
+                    .map(|ip| format!("via {ip}")),
             },
         }
     }
@@ -521,6 +550,25 @@ pub async fn require_session(
     next: Next,
 ) -> Response {
     let hash = match config::load_config() {
+        // Adding such a route is refused, but the port or the password can
+        // change afterwards. This holds whatever led here.
+        Ok(cfg) if cfg.web.password_hash.is_empty() && is_public(&cfg, &req) => {
+            return (
+                StatusCode::FORBIDDEN,
+                views::bare(
+                    "Password needed",
+                    html! {
+                        h1 { "Set a password first" }
+                        p {
+                            "This admin UI has no password, so it does not answer on a public \
+                             address. On the server, run "
+                            code class="mono" { "webhookr web password" } "."
+                        }
+                    },
+                ),
+            )
+                .into_response();
+        }
         Ok(cfg) => cfg.web.password_hash,
         // Fail closed: without the config there is no telling whether a
         // password is set, so say nothing beyond that it cannot be read.
@@ -562,6 +610,15 @@ pub async fn require_session(
         .then(|| req.uri().path_and_query().map(|p| p.as_str().to_string()))
         .flatten();
     Redirect::to(&login_url(page.as_deref())).into_response()
+}
+
+/// Whether a request came in on an address our own tunnel publishes. Someone
+/// else's proxy in front of the UI is theirs to protect.
+fn is_public(cfg: &AppConfig, req: &Request) -> bool {
+    let host = req.headers().get(header::HOST);
+    host.and_then(|host| host.to_str().ok())
+        .or_else(|| req.uri().host())
+        .is_some_and(|host| cloudflare::is_published(cfg, host))
 }
 
 fn login_url(next: Option<&str>) -> String {
@@ -787,24 +844,24 @@ mod tests {
         let mut throttle = Throttle::default();
         let mut now = Instant::now();
         for _ in 0..FREE_ATTEMPTS {
-            throttle.begin("a", now).unwrap();
+            throttle.begin("a", FREE_ATTEMPTS, now).unwrap();
         }
-        assert!(throttle.begin("a", now).is_err());
-        assert!(throttle.begin("b", now).is_ok(), "others are not affected");
+        assert!(throttle.begin("a", FREE_ATTEMPTS, now).is_err());
+        assert!(throttle.begin("b", FREE_ATTEMPTS, now).is_ok(), "others are not affected");
 
         for _ in 0..40 {
             now += MAX_WAIT;
             throttle
-                .begin("a", now)
+                .begin("a", FREE_ATTEMPTS, now)
                 .expect("a minute is always long enough");
         }
-        let wait = throttle.begin("a", now).unwrap_err();
+        let wait = throttle.begin("a", FREE_ATTEMPTS, now).unwrap_err();
         assert!(wait <= MAX_WAIT, "{wait:?}");
 
         throttle.succeeded("a");
-        assert!(throttle.begin("a", now).is_ok());
+        assert!(throttle.begin("a", FREE_ATTEMPTS, now).is_ok());
         now += FORGET_AFTER;
-        throttle.begin("c", now).unwrap();
+        throttle.begin("c", FREE_ATTEMPTS, now).unwrap();
         assert_eq!(throttle.clients.len(), 1, "old entries are dropped");
     }
 
@@ -833,6 +890,22 @@ mod tests {
         let a = origin("127.0.0.1", &[("x-forwarded-for", "2001:db8:1:2::1")]).address();
         let b = origin("127.0.0.1", &[("x-forwarded-for", "2001:db8:1:2:ffff::9")]).address();
         assert_eq!(a, b);
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_cannot_make_up_addresses_forever() {
+        let auth = Auth::default();
+        let mut waits = 0;
+        for n in 0..SHARED_ATTEMPTS + 5 {
+            let from = format!("203.0.113.{n}");
+            let client = origin("192.168.1.9", &[("x-forwarded-for", from.as_str())]).client("");
+            let refused = auth.check(&client, "guess".into(), "").await.unwrap_err();
+            waits += u32::from(matches!(refused, Refused::Wait(_)));
+        }
+        assert_eq!(waits, 5);
+        // Through the tunnel, one guesser must not hold up everybody else.
+        let tunnel = origin("127.0.0.1", &[("x-forwarded-for", "203.0.113.1")]);
+        assert_eq!(tunnel.client("").via, None);
     }
 
     #[test]

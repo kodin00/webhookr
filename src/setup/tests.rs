@@ -101,6 +101,8 @@ struct Fake {
     fails: Option<&'static str>,
     panics: Option<&'static str>,
     restart: Option<Restart>,
+    /// What the admin UI's port answers, one entry per question; then nothing.
+    open: Mutex<Vec<bool>>,
 }
 
 impl Fake {
@@ -163,6 +165,9 @@ impl Ops for Fake {
     fn restart_service(&self, _: Log) -> Result<Restart> {
         self.call("restart")?;
         Ok(self.restart.unwrap_or(Restart::Done))
+    }
+    fn admin_open(&self, _: &str) -> Option<bool> {
+        self.open.lock().unwrap().pop()
     }
     fn reboot_required(&self) -> bool {
         true
@@ -389,8 +394,30 @@ fn an_admin_ui_without_a_password_restarts_before_it_is_published() {
         restart: Some(Restart::Busy),
         ..Fake::default()
     };
-    assert!(!play(&busy, plan).0.ok);
+    assert!(!play(&busy, plan.clone()).0.ok);
     assert!(!busy.calls().iter().any(|c| c.starts_with("route")));
+
+    // The second run finds a password in the config, but the daemon has still
+    // not restarted; or there is no service to restart; or the restart did not
+    // help, because that daemon reads another config.
+    for (restart, open) in [
+        (Restart::Busy, vec![true]),
+        (Restart::NoService, vec![true, true]),
+        (Restart::Done, vec![true, true]),
+    ] {
+        let fake = Fake {
+            restart: Some(restart),
+            open: Mutex::new(open),
+            ..Fake::default()
+        };
+        assert!(!play(&fake, plan.clone()).0.ok, "{restart:?}");
+        assert!(!fake.calls().iter().any(|c| c.starts_with("route")));
+    }
+    let fixed = Fake {
+        open: Mutex::new(vec![false, true]),
+        ..Fake::default()
+    };
+    assert!(play(&fixed, plan).0.ok);
 }
 
 #[test]
@@ -516,6 +543,11 @@ fn an_address_that_serves_an_app_is_not_taken_over() {
     };
     assert!(complaint_with(&ubuntu(), &config, |_| {}).contains("already serves"));
     config.domain = Some("hooks.example.com".into());
+    assert_eq!(complaint_with(&ubuntu(), &config, |_| {}), "");
+
+    // Routed by hand before setup ran.
+    config.domain = None;
+    config.cloudflare_tunnel.as_mut().unwrap().routes[0].service = "http://localhost:9000".into();
     assert_eq!(complaint_with(&ubuntu(), &config, |_| {}), "");
 }
 

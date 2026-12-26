@@ -1057,22 +1057,30 @@ fn apply_branch_key(t: &mut config::BranchTarget, key: &str, value: &str) -> Res
 
 fn cmd_branch(action: BranchAction) -> Result<()> {
     let style = Style::stdout();
-    let mut cfg = config::load_config()?;
-    match action {
-        BranchAction::List { project } => {
-            let p = cfg
-                .get(&project)
-                .context(format!("unknown project id: {project}"))?;
-            println!(
-                "{} {}",
-                target_summary(&p.target(&p.branch).unwrap_or_else(|| p.clone())),
-                style.dim("(primary)")
-            );
-            for t in p.targets().iter().skip(1) {
-                println!("{}", target_summary(t));
-            }
-            return Ok(());
+    if let BranchAction::List { project } = &action {
+        let cfg = config::load_config()?;
+        let p = cfg
+            .get(project)
+            .context(format!("unknown project id: {project}"))?;
+        println!(
+            "{} {}",
+            target_summary(&p.target(&p.branch).unwrap_or_else(|| p.clone())),
+            style.dim("(primary)")
+        );
+        for t in p.targets().iter().skip(1) {
+            println!("{}", target_summary(t));
         }
+        return Ok(());
+    }
+    let done = config::update_config(|cfg| change_branch(cfg, action))?;
+    println!("{} {done}", style.ok_tag());
+    Ok(())
+}
+
+/// Apply a change to a project's branches; returns what to tell the user.
+fn change_branch(cfg: &mut config::AppConfig, action: BranchAction) -> Result<String> {
+    match action {
+        BranchAction::List { .. } => bail!("listing branches changes nothing"),
         BranchAction::Add {
             project,
             branch,
@@ -1109,7 +1117,7 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
             t.compose_profiles = profiles;
             p.branches.push(t);
             p.validate()?;
-            println!("{} added branch '{branch}' to {project}", style.ok_tag());
+            Ok(format!("added branch '{branch}' to {project}"))
         }
         BranchAction::Remove { project, branch } => {
             let p = cfg
@@ -1129,10 +1137,7 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 );
             }
             p.validate()?;
-            println!(
-                "{} removed branch '{branch}' from {project}",
-                style.ok_tag()
-            );
+            Ok(format!("removed branch '{branch}' from {project}"))
         }
         BranchAction::Set {
             project,
@@ -1150,11 +1155,9 @@ fn cmd_branch(action: BranchAction) -> Result<()> {
                 .with_context(|| format!("{project} has no extra branch '{branch}'"))?;
             apply_branch_key(t, &key, &value)?;
             p.validate()?;
-            println!("{} updated '{branch}' of {project}: {key}", style.ok_tag());
+            Ok(format!("updated '{branch}' of {project}: {key}"))
         }
     }
-    config::save_config(&cfg)?;
-    Ok(())
 }
 
 fn display_or_dash(value: &str) -> &str {
@@ -1567,7 +1570,10 @@ fn cmd_add(
     }
     project.validate()?;
 
-    let mut cfg = config::load_config()?;
+    let cfg = config::update_config(|cfg| {
+        cfg.upsert(project.clone());
+        Ok(cfg.clone())
+    })?;
     if !project.github_key_id.is_empty() && cfg.github_key(&project).is_none() {
         println!(
             "{} github key '{}' is not configured yet (see 'webhookr github-key list')",
@@ -1575,8 +1581,6 @@ fn cmd_add(
             project.github_key_id
         );
     }
-    cfg.upsert(project.clone());
-    config::save_config(&cfg)?;
 
     let hook_url = webhook_url(&cfg, &project.id);
     println!();
@@ -1630,8 +1634,7 @@ fn cmd_edit(
 ) -> Result<()> {
     let style = Style::stdout();
     let id = resolve_id(target, id)?;
-    let mut cfg = config::load_config()?;
-    {
+    let project = config::update_config(|cfg| {
         let p = cfg
             .get_mut(&id)
             .context(format!("unknown project id: {id}"))?;
@@ -1681,12 +1684,15 @@ fn cmd_edit(
             p.github_key_id = v.trim().to_string();
         }
         p.validate()?;
-    }
-    config::save_config(&cfg)?;
+        Ok(p.clone())
+    })?;
 
-    let p = cfg.get(&id).expect("project exists");
-    println!("{} updated project {}:", style.ok_tag(), style.cyan(&p.id));
-    print_project(p, &style);
+    println!(
+        "{} updated project {}:",
+        style.ok_tag(),
+        style.cyan(&project.id)
+    );
+    print_project(&project, &style);
     Ok(())
 }
 
@@ -1766,20 +1772,17 @@ fn cmd_key(target: Option<String>, id: Option<String>, rotate: bool) -> Result<(
         resolve_id(target, id)?
     };
 
-    let mut cfg = config::load_config()?;
-    {
-        let p = cfg
-            .get_mut(&resolved_id)
-            .context(format!("unknown project id: {resolved_id}"))?;
-        if rotate {
-            p.secret = util::generate_secret();
-        }
-    }
-    if rotate {
-        config::save_config(&cfg)?;
-    }
+    let unknown = || format!("unknown project id: {resolved_id}");
+    let cfg = if rotate {
+        config::update_config(|cfg| {
+            cfg.get_mut(&resolved_id).with_context(unknown)?.secret = util::generate_secret();
+            Ok(cfg.clone())
+        })?
+    } else {
+        config::load_config()?
+    };
 
-    let p = cfg.get(&resolved_id).expect("project exists");
+    let p = cfg.get(&resolved_id).with_context(unknown)?;
     let url = webhook_url(&cfg, &p.id);
     if rotate {
         println!(
@@ -2365,6 +2368,9 @@ fn cmd_web(action: WebAction) -> Result<()> {
                 "{} admin UI password set; everyone signed in has to sign in again",
                 style.ok_tag()
             );
+            if let Some(problem) = crate::host::settings_mismatch("web password") {
+                println!("{} {problem}", style.warn_tag());
+            }
         }
         WebAction::Disable => {
             config::update_config(|cfg| {
@@ -2857,20 +2863,21 @@ fn cmd_infisical_add(
 }
 
 fn cmd_infisical_remove(id: String) -> Result<()> {
-    let mut cfg = config::load_config()?;
-    let users = cfg.projects_using_infisical(&id);
-    if !users.is_empty() {
-        bail!(
-            "connection '{}' is still used by: {}; point those projects at another connection \
-             or clear their source first",
-            id,
-            users.join(", ")
-        );
-    }
-    if cfg.remove_infisical_connection(&id).is_none() {
-        bail!("unknown Infisical connection: {id}");
-    }
-    config::save_config(&cfg)?;
+    config::update_config(|cfg| {
+        let users = cfg.projects_using_infisical(&id);
+        if !users.is_empty() {
+            bail!(
+                "connection '{}' is still used by: {}; point those projects at another connection \
+                 or clear their source first",
+                id,
+                users.join(", ")
+            );
+        }
+        if cfg.remove_infisical_connection(&id).is_none() {
+            bail!("unknown Infisical connection: {id}");
+        }
+        Ok(())
+    })?;
     println!("removed connection: {id}");
     Ok(())
 }
@@ -3035,19 +3042,20 @@ async fn cmd_github_key_add(
 fn cmd_github_key_remove(target: Option<String>, id: Option<String>) -> Result<()> {
     let style = Style::stdout();
     let id = resolve_id(target, id)?;
-    let mut cfg = config::load_config()?;
-    let users = projects_using_github_key(&cfg, &id);
-    if !users.is_empty() {
-        bail!(
-            "github key '{}' is still used by: {}; unlink those projects first (`webhookr edit <id> --github-key \"\"`)",
-            id,
-            users.join(", ")
-        );
-    }
-    if cfg.remove_key(&id).is_none() {
-        bail!("unknown github key: {id}");
-    }
-    config::save_config(&cfg)?;
+    config::update_config(|cfg| {
+        let users = projects_using_github_key(cfg, &id);
+        if !users.is_empty() {
+            bail!(
+                "github key '{}' is still used by: {}; unlink those projects first (`webhookr edit <id> --github-key \"\"`)",
+                id,
+                users.join(", ")
+            );
+        }
+        if cfg.remove_key(&id).is_none() {
+            bail!("unknown github key: {id}");
+        }
+        Ok(())
+    })?;
     println!("{} removed github key: {}", style.ok_tag(), style.cyan(&id));
     Ok(())
 }

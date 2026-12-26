@@ -406,6 +406,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_a_password_the_ui_stays_off_the_tunnels_addresses() {
+        let _env = Env::new("published");
+        config::save_config(&full_config()).unwrap();
+        let app = app();
+        // Whatever port the config says the UI is on: the request is here.
+        for host in ["hooks.example.com", "HOOKS.example.com.", "hooks.example.com:443"] {
+            for path in ["/", "/settings", "/f/nav"] {
+                let reply = send(&app, "GET", path, &[("host", host)], "").await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{host}{path}");
+            }
+            let reply = send(&app, "POST", "/webhook/site", &[("host", host)], "").await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "webhooks still work");
+        }
+        // The owner's own proxy, set up before any of this existed.
+        let reply = send(&app, "GET", "/", &[("host", "deploy.example.com")], "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+
+        with_password(full_config());
+        let reply = send(&app, "GET", "/", &[("host", "hooks.example.com")], "").await;
+        assert_eq!(reply.location(), "/login");
+    }
+
+    #[tokio::test]
     async fn without_a_password_nothing_asks_for_one() {
         let _env = Env::new("open");
         config::save_config(&full_config()).unwrap();

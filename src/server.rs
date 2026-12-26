@@ -48,6 +48,15 @@ impl WebOverride {
 pub async fn serve(port: Option<u16>, web_override: WebOverride) -> Result<()> {
     let mut cfg = config::load_config()?;
     if let Some(p) = port {
+        if p != config::listen_port(&cfg.listen_addr)
+            && (cfg.registry.is_some() || cfg.cloudflare_tunnel.is_some())
+        {
+            eprintln!(
+                "webhookr: --port {p} differs from the configured {}, which the tunnel and the \
+                 registry use; they will not reach this process",
+                cfg.listen_addr
+            );
+        }
         cfg.listen_addr = replace_port(&cfg.listen_addr, p);
     }
     web_override.apply(&mut cfg.web);

@@ -27,14 +27,18 @@ pub(crate) fn lock_across_processes(target: &Path) -> Option<fs::File> {
     name.push(".lock");
     let path = target.with_file_name(name);
     fs::create_dir_all(path.parent()?).ok()?;
-    let file = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .ok()?;
+    let file = open_lock(&path).ok()?;
     file.lock().ok()?;
     Some(file)
+}
+
+/// Open a lock file, private: whoever can open it can hold everyone else up.
+pub(crate) fn open_lock(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// Directory that holds the config file.
@@ -1630,7 +1634,9 @@ pub(crate) fn write_atomic(path: &Path, text: &str, owner_only: bool) -> Result<
     Ok(())
 }
 
-/// Persist config to disk. Takes [`CONFIG_LOCK`]; see [`save_config_inner`].
+/// Write a whole config. Only for tests, which start from one: anything else would
+/// overwrite what another process saved meanwhile, so use [`update_config`].
+#[cfg(test)]
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
     let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _file = lock_across_processes(&config_path());

@@ -8,7 +8,7 @@
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -797,6 +797,90 @@ fn service_user() -> Option<String> {
     unit_user(&unit)
 }
 
+/// Why settings saved by this process would not reach the installed daemon: it
+/// runs as another account, or is told to look somewhere else. `None` when they
+/// would, or when no service is installed. The message suggests running
+/// `webhookr <command>` the right way.
+pub fn settings_mismatch(command: &str) -> Option<String> {
+    if !systemd_running() {
+        return None;
+    }
+    let shown = probe(
+        "systemctl",
+        &["show", "webhookr", "-p", "LoadState,User,Environment"],
+    )?;
+    mismatch(&shown, &current_user()?, command, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// [`settings_mismatch`], from the output of `systemctl show`.
+fn mismatch(
+    shown: &str,
+    user: &str,
+    command: &str,
+    ours: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let property = |name: &str| {
+        shown
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_default()
+            .trim()
+    };
+    if property("LoadState") != "loaded" {
+        return None;
+    }
+    let owner = Some(property("User"))
+        .filter(|user| !user.is_empty())
+        .unwrap_or("root");
+    let same_user = owner == user;
+
+    // `env` arguments that turn our environment into the service's.
+    let (mut unset, mut set) = (String::new(), String::new());
+    let home = |sub: &str| dirs::home_dir().map(|home| home.join(sub));
+    for (name, default) in [
+        ("WEBHOOKR_CONFIG", None),
+        ("WEBHOOKR_CONFIG_DIR", None),
+        ("WEBHOOKR_STATE_DIR", None),
+        ("XDG_CONFIG_HOME", home(".config")),
+        ("XDG_DATA_HOME", home(".local/share")),
+    ] {
+        let theirs = property("Environment")
+            .split_whitespace()
+            .find_map(|pair| {
+                let (key, value) = pair.trim_matches('"').split_once('=')?;
+                (key == name).then(|| value.to_string())
+            });
+        // sudo starts the other account with a clean environment.
+        let ours = ours(name).filter(|_| same_user);
+        let effective = |value: &Option<String>| value.clone().map(PathBuf::from).or(default.clone());
+        if effective(&theirs) != effective(&ours) {
+            match theirs {
+                Some(value) => set.push_str(&format!("{name}={value} ")),
+                None => unset.push_str(&format!("-u {name} ")),
+            }
+        }
+    }
+    if same_user && unset.is_empty() && set.is_empty() {
+        return None;
+    }
+    let sudo = if same_user {
+        String::new()
+    } else {
+        format!("sudo -u {owner} -H ")
+    };
+    let env = if unset.is_empty() && set.is_empty() {
+        ""
+    } else {
+        "env "
+    };
+    Some(format!(
+        "the webhookr service runs as {owner} and would not see settings saved here. \
+         Run instead: {sudo}{env}{unset}{set}webhookr {command}"
+    ))
+}
+
 fn unit_user(unit: &str) -> Option<String> {
     unit.lines()
         .filter_map(|line| line.trim().strip_prefix("User="))
@@ -1281,6 +1365,35 @@ mod tests {
         assert!(started.elapsed() < PROBE_TIMEOUT * 3);
         assert_eq!(probe("echo", &["hi"]).as_deref(), Some("hi"));
         assert_eq!(probe("false", &[]), None);
+    }
+
+    #[test]
+    fn settings_must_reach_the_account_the_service_runs_as() {
+        let none = |_: &str| None;
+        let unit = |user: &str, env: &str| {
+            format!("LoadState=loaded\nUser={user}\nEnvironment={env}\n")
+        };
+        assert_eq!(mismatch(&unit("ops", ""), "ops", "init", none), None);
+        assert_eq!(mismatch(&unit("", ""), "root", "init", none), None);
+        assert_eq!(
+            mismatch("LoadState=not-found\nUser=\n", "ops", "init", none),
+            None
+        );
+        let other = mismatch(&unit("ops", ""), "root", "init", none).unwrap();
+        assert!(other.ends_with("Run instead: sudo -u ops -H webhookr init"));
+
+        let moved = unit("ops", "RUST_LOG=info WEBHOOKR_CONFIG_DIR=/srv/hooks");
+        let text = mismatch(&moved, "ops", "init", none).unwrap();
+        assert!(text.ends_with("Run instead: env WEBHOOKR_CONFIG_DIR=/srv/hooks webhookr init"));
+        let same = |name: &str| (name == "WEBHOOKR_CONFIG_DIR").then(|| "/srv/hooks".to_string());
+        assert_eq!(mismatch(&moved, "ops", "init", same), None);
+        let text = mismatch(&unit("ops", ""), "ops", "init", same).unwrap();
+        assert!(text.contains("env -u WEBHOOKR_CONFIG_DIR webhookr init"));
+
+        // Spelling out the default directory changes nothing.
+        let home = dirs::home_dir().unwrap().join(".config");
+        let xdg = |name: &str| (name == "XDG_CONFIG_HOME").then(|| home.display().to_string());
+        assert_eq!(mismatch(&unit("ops", ""), "ops", "init", xdg), None);
     }
 
     #[test]

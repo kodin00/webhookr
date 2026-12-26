@@ -142,6 +142,9 @@ pub async fn route_cli(action: RouteAction) -> Result<()> {
 }
 
 fn connect(wanted: Option<String>) -> Result<()> {
+    if let Some(problem) = crate::host::settings_mismatch("cloudflare connect") {
+        bail!("{problem}");
+    }
     let interactive = io::stdin().is_terminal();
     let token = if interactive {
         println!("Create an API token at {}", paint("36", TOKEN_URL));

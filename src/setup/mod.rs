@@ -282,12 +282,18 @@ fn check_not_routed(what: &str, hostname: &str, config: &AppConfig) -> Result<()
             .as_deref()
             .is_some_and(|stored| stored.eq_ignore_ascii_case(hostname))
     };
+    let leads_to = |service: &str, address: &str| {
+        crate::cloudflare::reaches_port(service, config::listen_port(address))
+    };
     let routes = config.cloudflare_tunnel.iter().flat_map(|t| &t.routes);
     for route in routes {
-        // Running setup again keeps the addresses it set the first time.
+        // Running setup again keeps the addresses it set the first time, and
+        // ones that already lead where they should.
         if route.hostname.eq_ignore_ascii_case(hostname)
-            && !(what == "the webhook address" && own(&config.domain))
-            && !(what == "the admin address" && own(&config.web.hostname))
+            && !(what == "the webhook address"
+                && (own(&config.domain) || leads_to(&route.service, &config.listen_addr)))
+            && !(what == "the admin address"
+                && (own(&config.web.hostname) || leads_to(&route.service, &config.web.listen_addr)))
         {
             bail!(
                 "{hostname} already serves {}; pick another name for {what}",
@@ -329,6 +335,11 @@ pub async fn cli(args: InitArgs) -> Result<()> {
         );
     }
     let dry_run = args.dry_run;
+    // Setup restarts and publishes the service, so what it saves (the admin
+    // password above all) has to be what the service reads.
+    if let Some(problem) = tokio::task::spawn_blocking(|| host::settings_mismatch("init")).await? {
+        bail!("{problem}");
+    }
 
     println!("Checking this server...");
     let (host, _sudo) = tokio::task::spawn_blocking(move || {

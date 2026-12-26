@@ -863,11 +863,7 @@ impl Installer {
     fn lock_file(&self) -> Result<fs::File> {
         private_dir(&self.root)?;
         let path = self.root.join(".lock");
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
+        config::open_lock(&path)
             .with_context(|| format!("failed to open {}", path.display()))
     }
 

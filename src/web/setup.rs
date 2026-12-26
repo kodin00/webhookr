@@ -205,18 +205,32 @@ struct Draft {
 impl Draft {
     /// Defaults for this machine: whatever it is missing.
     fn for_host(host: &HostInfo, cfg: &AppConfig) -> Self {
+        let zone = cfg.cloudflare_tunnel.as_ref().map(|t| t.zone_name.as_str());
+        // What an earlier run chose, as it is typed: without the zone.
+        let stored = |hostname: Option<&str>, default: &str| {
+            hostname
+                .zip(zone)
+                .and_then(|(host, zone)| host.strip_suffix(zone)?.strip_suffix('.'))
+                .unwrap_or(default)
+                .to_string()
+        };
+        let registry = cfg.registry.as_ref();
         Self {
             upgrade_os: host.supported,
             install_docker: host.supported && !(host.docker.is_some() && host.compose),
             auto_updates: host.supported && !host.auto_updates,
             reboot_at: "04:00".into(),
             hooks: true,
-            hooks_name: "hooks".into(),
+            hooks_name: stored(cfg.domain.as_deref(), "hooks"),
             // Setting it up again would replace the password.
             admin: cfg.web.password_hash.is_empty(),
-            admin_name: "webhookr".into(),
-            registry_name: "registry".into(),
-            registry_port: DEFAULT_REGISTRY_PORT.to_string(),
+            admin_name: stored(cfg.web.hostname.as_deref(), "webhookr"),
+            registry_name: stored(registry.map(|r| r.hostname.as_str()), "registry"),
+            registry_port: registry
+                .map_or(DEFAULT_REGISTRY_PORT, |r| r.port)
+                .to_string(),
+            registry_email: registry.map(|r| r.acme_email.clone()).unwrap_or_default(),
+            registry_dynamic: registry.is_none_or(|r| r.dynamic_dns),
             ..Self::default()
         }
     }
@@ -984,7 +998,7 @@ fn render_system(wizard: &Wizard, error: Option<&str>) -> Result<Response, WebEr
                             views::checkbox("auto_updates", draft.auto_updates,
                                 "Install security updates automatically",
                                 Some(if host.auto_updates {
-                                    "Already on. Tick this to change its settings."
+                                    "Already on. Ticking this replaces its settings: security updates only, and the reboot choice below."
                                 } else {
                                     "Every day from now on. Only security fixes, no other upgrades."
                                 })),
@@ -1451,8 +1465,8 @@ fn render_registry(wizard: &Wizard, error: Option<&str>) -> Result<Response, Web
                                 }
                                 (views::checkbox("registry_dynamic", draft.registry_dynamic,
                                     "This server's IP address can change",
-                                    Some("Checks it every minute and updates the DNS record. Usual at \
-                                          home, rarely needed on a rented server.")))
+                                    Some("Checks it every minute and updates the DNS record. You can \
+                                          turn it off on a rented server with a fixed address.")))
                             },
                         ))
                     } @else {

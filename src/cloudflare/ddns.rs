@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Two operators, so that neither can move our records on its own.
+/// Two operators, so that a wrong answer from one is noticed. When only one
+/// answers it is believed: an address that is out of date is the likelier harm.
 pub const IP_SOURCES: [&str; 2] = ["https://checkip.amazonaws.com", "https://api.ipify.org"];
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);

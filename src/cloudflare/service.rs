@@ -5,7 +5,9 @@ use crate::config::{listen_port, AppConfig};
 use crate::setup::WEB_PORT;
 use anyhow::{bail, Context, Result};
 use reqwest::Url;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
+use std::time::Duration;
 
 /// Lowercase a hostname and check its shape.
 pub fn normalize_hostname(value: &str) -> Result<String> {
@@ -122,16 +124,62 @@ pub fn check_exposure(cfg: &AppConfig, service: &str) -> Result<()> {
             "port {admin_port} is the webhookr admin UI, which has no password yet. Anyone who opened it could run commands on this server. Set an admin password first"
         );
     }
+    if reaches_this_host(&url, true) && open_admin_ui(service) == Some(true) {
+        bail!(
+            "a webhookr admin UI answers at {service} without a login. Anyone who opened it could run commands on this server. Set an admin password as the account webhookr runs as, restart webhookr, and try again"
+        );
+    }
     Ok(())
+}
+
+/// Whether a webhookr admin UI answers at `service` without asking for a login.
+/// `None` when nothing answers. The config says what the daemon should do; this
+/// says what the one running now does, which may be an older version, not
+/// restarted yet, or another account's. Blocking.
+pub fn open_admin_ui(service: &str) -> Option<bool> {
+    let url = parse(service).ok()?;
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?
+        .get(url)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return Some(false);
+    }
+    let mut page = Vec::new();
+    // The title is near the top of every version's page.
+    let _ = response.take(64 * 1024).read_to_end(&mut page);
+    Some(String::from_utf8_lossy(&page).contains(" - webhookr</title>"))
+}
+
+/// Whether a service is the given port on this machine. Does no lookups.
+pub fn reaches_port(service: &str, port: u16) -> bool {
+    parse(service).is_ok_and(|url| {
+        url.port_or_known_default() == Some(port) && reaches_this_host(&url, false)
+    })
 }
 
 /// Whether a service is the admin UI. Does no lookups, so it is safe to call
 /// often; a name that is neither an address nor localhost counts as elsewhere.
 pub fn is_admin_service(cfg: &AppConfig, service: &str) -> bool {
-    parse(service).is_ok_and(|url| {
-        url.port_or_known_default() == Some(listen_port(&cfg.web.listen_addr))
-            && reaches_this_host(&url, false)
-    })
+    reaches_port(service, listen_port(&cfg.web.listen_addr))
+}
+
+/// Whether `host`, a request's Host header, is a name this server's tunnel
+/// publishes.
+pub fn is_published(cfg: &AppConfig, host: &str) -> bool {
+    let name = host
+        .rsplit_once(':')
+        .map_or(host, |(name, _)| name)
+        .trim_end_matches('.');
+    cfg.cloudflare_tunnel
+        .iter()
+        .flat_map(|tunnel| &tunnel.routes)
+        .any(|route| route.hostname.eq_ignore_ascii_case(name))
 }
 
 /// Routes that lead to an admin UI without a password. [`check_exposure`]
@@ -206,6 +254,47 @@ pub fn is_public_v4(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that sends one fixed answer, as many times as asked.
+    fn answering(response: &'static str) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 2048]);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn what_the_running_admin_ui_does_counts_not_what_the_config_says() {
+        const OPEN: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n\
+             <html><head><title>Projects - webhookr</title></head></html>";
+        const LOGIN: &str =
+            "HTTP/1.1 303 See Other\r\nlocation: /login\r\nconnection: close\r\n\r\n";
+        const APP: &str =
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n<title>My shop</title>";
+        // Set in this config, which the daemon that answers may never read, and
+        // on another port than this config knows.
+        let mut cfg = AppConfig::default();
+        cfg.web.password_hash = "set".into();
+        let open = answering(OPEN);
+        assert_eq!(open_admin_ui(&open), Some(true));
+        assert!(check_exposure(&cfg, &open).is_err());
+        for fine in [LOGIN, APP] {
+            let service = answering(fine);
+            assert_eq!(open_admin_ui(&service), Some(false));
+            check_exposure(&cfg, &service).unwrap();
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap();
+        assert_eq!(open_admin_ui(&format!("http://{closed}")), None);
+    }
     use crate::config::{Route, TunnelConfig};
 
     #[test]

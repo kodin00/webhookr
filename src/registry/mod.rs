@@ -290,7 +290,13 @@ pub async fn cli(action: RegistryAction) -> Result<()> {
                 acme_email: email,
                 dynamic_dns: !static_ip,
             };
-            let credentials = blocking(move || install_with(&options, force, &print_line)).await?;
+            let credentials = blocking(move || {
+                if let Some(problem) = crate::host::settings_mismatch("registry install ...") {
+                    bail!("{problem}");
+                }
+                install_with(&options, force, &print_line)
+            })
+            .await?;
             let address = config::load_config()?
                 .registry
                 .map(|r| r.address())

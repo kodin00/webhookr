@@ -45,6 +45,9 @@ pub(super) trait Ops: Sync {
     fn install_registry(&self, options: &InstallOptions, log: Log) -> Result<Credentials>;
     fn restart_service(&self, log: Log) -> Result<Restart>;
     fn reboot_required(&self) -> bool;
+    /// Whether the admin UI at `service` lets anyone in; `None` when nothing
+    /// answers there.
+    fn admin_open(&self, service: &str) -> Option<bool>;
     fn registry_reachability(&self) -> Result<Reachability>;
     /// Whether webhookr answers on this public hostname, waiting a little.
     fn answers(&self, hostname: &str) -> bool;
@@ -194,14 +197,25 @@ fn enable_admin(ops: &dyn Ops, admin: &AdminPlan, log: Log) -> Result<()> {
     let Some(hostname) = &admin.hostname else {
         return Ok(());
     };
-    // A daemon started without a password may go on serving without one until
-    // it restarts. It must not be reachable from the internet meanwhile.
-    if was_open && ops.restart_service(log)? == Restart::Busy {
-        bail!("a deploy is running, so webhookr cannot restart to turn the password on; try again when it is done");
+    let service = local_service(&address);
+    // A daemon started without a password, or before this version, goes on
+    // serving without one until it restarts. It must not be reachable from the
+    // internet meanwhile, so what counts is its answer, not the config.
+    if was_open || ops.admin_open(&service) == Some(true) {
+        match ops.restart_service(log)? {
+            Restart::Busy => bail!("a deploy is running, so webhookr cannot restart to turn the password on; try again when it is done"),
+            Restart::NoService if ops.admin_open(&service) == Some(true) => bail!("the admin UI is running without a login, so it was not published. Restart `webhookr serve`, then try again"),
+            Restart::NoService => {}
+            Restart::Done => {
+                if ops.admin_open(&service) == Some(true) {
+                    bail!("the admin UI still answers without a login after a restart, so it was not published. The service may read another account's settings");
+                }
+            }
+        }
     }
     ops.add_route(Route {
         hostname: hostname.clone(),
-        service: local_service(&address),
+        service,
         project_id: String::new(),
     })?;
     config::update_config(|config| {
@@ -381,6 +395,17 @@ impl Ops for System {
 
     fn reboot_required(&self) -> bool {
         host::inspect().reboot_required
+    }
+
+    fn admin_open(&self, service: &str) -> Option<bool> {
+        // Right after a restart it takes a moment to listen.
+        for _ in 0..10 {
+            if let Some(open) = cloudflare::open_admin_ui(service) {
+                return Some(open);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        None
     }
 
     fn registry_reachability(&self) -> Result<Reachability> {

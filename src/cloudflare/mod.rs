@@ -22,8 +22,8 @@ pub use cli::{cli, route_cli, CloudflareAction, RouteAction};
 pub use ddns::background;
 #[allow(unused_imports)] // for the setup wizards and the web UI
 pub use service::{
-    certificate_warning, exposed_admin_routes, in_zone, is_admin_service, normalize_hostname,
-    parse_service,
+    certificate_warning, exposed_admin_routes, in_zone, is_admin_service, is_published,
+    normalize_hostname, open_admin_ui, parse_service, reaches_port,
 };
 
 use crate::config::{self, AppConfig, DirectRecord, Route, TunnelConfig};
@@ -150,11 +150,7 @@ fn lock() -> Result<File> {
     let dir = config::state_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let path = dir.join("cloudflare.lock");
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
+    let file = config::open_lock(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
     file.lock()
         .with_context(|| format!("failed to lock {}", path.display()))?;
@@ -591,6 +587,10 @@ impl Env {
             }
         }
         attempt("Stopping the connector", self.connector.remove(log))?;
+        // Still serving: forgetting its routes now would hide what is public.
+        if self.connector.connected() {
+            bail!("the tunnel connector is still running; stop the webhookr-cloudflared container, then try again");
+        }
         match &session {
             Ok(_) if tunnel.tunnel_id.is_empty() => {}
             Ok(_) if shared => log(&format!(

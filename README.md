@@ -147,6 +147,8 @@ webhookr route remove app.example.com
   `a.b.example.com`).
 - Cloudflare limits uploads through its proxy (100 MB on the free plan).
 - A route to the admin UI is refused until it has a password.
+- Before going back to webhookr 0.6 or older, remove the admin UI's route: those
+  versions have no login.
 - Changing the webhook or admin port later does not update existing routes; add
   the route again.
 

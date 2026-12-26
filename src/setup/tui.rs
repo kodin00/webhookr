@@ -1189,7 +1189,7 @@ impl Wizard {
             Item::AutoUpdates => (
                 "Install security updates automatically",
                 if self.host.auto_updates {
-                    "Already on. Tick to set it up again.".into()
+                    "Already on. Ticking this replaces its settings with security updates only.".into()
                 } else {
                     String::new()
                 },
