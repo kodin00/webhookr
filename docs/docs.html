@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Documentation · webhookr</title>
-  <meta name="description" content="webhookr documentation: install, CLI reference, deployment presets, rollback, web admin UI, GitHub webhooks, Telegram, reverse proxy and systemd.">
+  <meta name="description" content="webhookr documentation: install, server setup, Cloudflare Tunnel, image registry, CLI reference, deployment presets, rollback, web admin UI, GitHub webhooks, Telegram, reverse proxy and systemd.">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#09090b">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -65,6 +65,7 @@
           <p class="toc-group">Getting started</p>
           <ul>
             <li><a href="#install">Install &amp; updating</a></li>
+            <li><a href="#server-setup">Server setup &amp; Cloudflare</a></li>
             <li><a href="#how-it-works">How it works</a></li>
             <li><a href="#quick-start">Quick start</a></li>
           </ul>
@@ -75,6 +76,7 @@
             <li><a href="#multi-branch">Multi-branch deploys</a></li>
             <li><a href="#secrets">Deploy secrets</a></li>
             <li><a href="#rollback">Rollback &amp; database backups</a></li>
+            <li><a href="#registry">Image registry</a></li>
             <li><a href="#web-ui">Web admin UI</a></li>
             <li><a href="#tui">TUI key bindings</a></li>
           </ul>
@@ -107,13 +109,26 @@
           <code id="install-cmd">curl -fsSL https://github.com/kodin00/webhookr/releases/latest/download/install.sh | sh</code>
           <button class="copy-btn" type="button" data-copy-target="#install-cmd" aria-label="Copy install command"><svg class="icon i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="icon i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg><span class="copy-label">Copy</span></button>
         </div>
-        <p>This installs the Linux x86_64 binary to <code>/usr/local/bin/webhookr</code> (override with <code>WEBHOOKR_INSTALL_DIR</code>), verifies its checksum, and sets up a <code>webhookr</code> systemd service that starts on boot and restarts on failure.</p>
+        <p>This installs the Linux binary (x86_64 or ARM64) to <code>/usr/local/bin/webhookr</code>, verifies its checksum, and sets up a <code>webhookr</code> systemd service that starts on boot and restarts on failure. The first time, it then opens <a href="#server-setup">server setup</a>. The script itself never changes your OS packages.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Variable</th><th scope="col">Effect</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>WEBHOOKR_NO_INIT=1</code></td><td>Do not open setup after a first install</td></tr>
+              <tr><td><code>WEBHOOKR_USER=&lt;name&gt;</code></td><td>Account the service runs as (default: the current one on an update, else whoever runs the command)</td></tr>
+              <tr><td><code>WEBHOOKR_INSTALL_DIR=&lt;dir&gt;</code></td><td>Where the binary goes</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>With <code>curl ... | sh</code>, put these on the <code>sh</code> side: <code>curl ... | WEBHOOKR_NO_INIT=1 sh</code>.</p>
 
         <h3>Updating</h3>
         <p>From the app: <strong>Settings → Version → Update and restart</strong> in the web UI, or <code>Update webhookr</code> (<kbd>v</kbd>) in the TUI. From a shell:</p>
 <pre data-lang="sh"><code>webhookr version       # what is running, and what is published
 webhookr update        # replace this binary with the published build</code></pre>
-        <p>Re-running the install one-liner also works. It overwrites the binary, rewrites the systemd unit, and restarts the service. Run it from the same account as before: the unit's <code>User=</code> is set to whoever invoked the script, and a different <code>$HOME</code> means a different <code>config.json</code> (every project appears to vanish). <code>releases/latest/download</code> serves whatever <code>latest</code> points at right now, so if you push and install within a couple of minutes you can silently reinstall the old build. <code>webhookr version</code> is the check.</p>
+        <p>Re-running the install one-liner also works. It replaces the binary, rewrites the systemd unit, and restarts the service, keeping the account it runs as. On a server that is already configured it does not open setup. <code>releases/latest/download</code> serves whatever <code>latest</code> points at right now, so if you push and install within a couple of minutes you can silently reinstall the old build. <code>webhookr version</code> is the check.</p>
         <p>Self-update needs write access to the installed binary. The daemon does not run as root, so a root-owned binary must be updated via the install one-liner (which uses <code>sudo</code>). Updating from the web UI or <code>serve</code> exits the process on purpose so the service manager starts the new binary. Under systemd it comes back; in a terminal it does not.</p>
 <pre data-lang="console"><code>$ webhookr version
 running:   0.2.1 (73deef9)
@@ -128,6 +143,68 @@ published: 0.2.1 (73deef9) (up to date)</code></pre>
         </ul>
 <pre data-lang="sh"><code>mise exec -- cargo build --release</code></pre>
         <p>The binary is <code>target/release/webhookr</code>.</p>
+      </section>
+
+      <!-- ===== Server setup ===== -->
+      <section id="server-setup">
+        <h2>Server setup</h2>
+        <p>On a fresh Debian (12+) or Ubuntu (22.04+) server, the install command opens a setup wizard. You can start it yourself at any time; it is safe to run again:</p>
+<pre data-lang="sh"><code>webhookr init              # asks: browser or terminal
+webhookr init --web        # browser setup (--port to change its port, 29992)
+webhookr init --tui        # terminal setup
+webhookr init --dry-run    # go through it, then print the plan and change nothing</code></pre>
+        <p><strong>Browser setup</strong> only listens on the server itself, so it prints an <code>ssh -L</code> command to run on your own computer and a one-time code to enter. Press <kbd>Enter</kbd> in the terminal for a new code. Both wizards do the same things, and every part can be skipped:</p>
+        <ol>
+          <li>Install OS updates, Docker, and automatic security updates (with an optional daily reboot time for updates that need one).</li>
+          <li>Connect a Cloudflare Tunnel, so the server is reachable without opening ports.</li>
+          <li>Publish an address for webhooks, such as <code>hooks.example.com</code>.</li>
+          <li>Turn on the <a href="#web-ui">admin UI</a> with a password, optionally on its own subdomain.</li>
+          <li>Install an <a href="#registry">image registry</a>.</li>
+        </ol>
+        <p>If the server has no projects yet, publishing the webhook address also makes the webhook port local-only. A server that already has projects keeps its listen address. Nothing here installs a reverse proxy: ports 80 and 443 stay free for your own projects.</p>
+        <p>On another Linux distribution, install Docker yourself; the wizard then offers the Cloudflare, admin UI and registry steps.</p>
+
+        <h3>Cloudflare token</h3>
+        <p>Create a custom token under <a href="https://dash.cloudflare.com/profile/api-tokens">My Profile → API Tokens</a>, limited to the domain you want to use, with:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Permission</th><th scope="col">Used for</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Account → Cloudflare Tunnel → Edit</td><td>The tunnel and its routes</td></tr>
+              <tr><td>Zone → DNS → Edit</td><td>The subdomains</td></tr>
+              <tr><td>Zone → Zone → Read</td><td>Finding your domain</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>It is stored encrypted. The key is on the same server, so this protects a copied or backed-up config directory, not a server someone has already broken into. The tunnel connector runs as the <code>webhookr-cloudflared</code> container and needs outbound port 7844 (TCP and UDP).</p>
+<pre data-lang="sh"><code>webhookr cloudflare connect      # connect, change the token, or repair
+webhookr cloudflare status
+webhookr cloudflare update       # update cloudflared; nothing does this by itself
+webhookr cloudflare disconnect   # remove the tunnel, its DNS records and the token here</code></pre>
+        <p><code>disconnect</code> does not revoke the token; delete it in the Cloudflare dashboard.</p>
+
+        <h3 id="subdomains">Subdomains</h3>
+        <p>Give any app on the server a subdomain through the tunnel, from the <strong>Domains</strong> page in the web UI, <kbd>t</kbd> in the TUI, or the CLI:</p>
+<pre data-lang="sh"><code>webhookr route add app.example.com 3000                        # a local port
+webhookr route add api.example.com http://localhost:8080 --project api
+webhookr route list
+webhookr route remove app.example.com</code></pre>
+        <ul>
+          <li>Tunnel rules and DNS records that webhookr did not create are left alone. If a name is already in use, adding it is refused unless you pass <code>--force</code>.</li>
+          <li>Cloudflare's free certificate covers one level (<code>app.example.com</code>, not <code>a.b.example.com</code>).</li>
+          <li>Cloudflare limits uploads through its proxy (100 MB on the free plan).</li>
+          <li>A route to the admin UI is refused until it has a password.</li>
+          <li>Changing the webhook or admin port later does not update existing routes; add the route again.</li>
+        </ul>
+
+        <h3 id="dynamic-dns">Dynamic DNS</h3>
+        <p>Tunnel subdomains keep working when the server's IP address changes. For a name that has to point straight at the server, such as the registry, <code>webhookr serve</code> checks the public IPv4 address every minute and updates the record:</p>
+<pre data-lang="sh"><code>webhookr cloudflare ddns add direct.example.com
+webhookr cloudflare ddns list
+webhookr cloudflare ddns remove direct.example.com</code></pre>
+        <p>A name like this shows the server's real IP address to anyone who looks it up.</p>
       </section>
 
       <!-- ===== How it works ===== -->
@@ -183,6 +260,11 @@ webhookr</code></pre>
               <tr><td><code>webhookr serve [-p, --port &lt;PORT&gt;] [--web] [--no-web] [--web-port &lt;PORT&gt;]</code></td><td>Run the daemon in the foreground; <code>--port</code> overrides the configured port. <code>--web</code> starts the admin UI for this run only.</td></tr>
               <tr><td><code>webhookr web enable [--port &lt;PORT&gt;] [--addr &lt;ADDR&gt;] [--hostname &lt;HOST&gt;]</code></td><td>Turn the browser admin UI on (persisted).</td></tr>
               <tr><td><code>webhookr web port &lt;PORT|HOST:PORT&gt;</code></td><td>Set the browser admin UI port or listen address.</td></tr>
+              <tr><td><code>webhookr init [--web|--tui] [--port &lt;PORT&gt;] [--dry-run]</code></td><td>Set up this server; see <a href="#server-setup">Server setup</a>.</td></tr>
+              <tr><td><code>webhookr cloudflare connect|status|update|disconnect</code></td><td>Manage the Cloudflare Tunnel; <code>cloudflare ddns list|add|remove</code> manages <a href="#dynamic-dns">dynamic DNS</a>.</td></tr>
+              <tr><td><code>webhookr route list|add|remove</code></td><td>Manage which <a href="#subdomains">subdomain</a> reaches which app.</td></tr>
+              <tr><td><code>webhookr registry install|status|rotate|uninstall</code></td><td>Manage the <a href="#registry">image registry</a>; <code>registry trigger list|add|remove</code> sets which images deploy a project.</td></tr>
+              <tr><td><code>webhookr web password [--clear]</code></td><td>Set the admin UI password (hidden prompt, or stdin), or remove it.</td></tr>
               <tr><td><code>webhookr web disable</code> / <code>webhookr web status</code></td><td>Turn it off / show its status, listen address, and URLs.</td></tr>
               <tr><td><code>webhookr domain</code></td><td>Show the configured public domain.</td></tr>
               <tr><td><code>webhookr domain set &lt;DOMAIN&gt;</code> / <code>webhookr domain clear</code></td><td>Set or clear the public domain (e.g. <code>hooks.example.com</code>) used for webhook URLs (<code>https://&lt;domain&gt;/hooks/&lt;id&gt;</code>).</td></tr>
@@ -364,26 +446,53 @@ webhookr rollback &lt;id&gt; --no-db --yes      # code only, no prompt</code></p
         </ul>
       </section>
 
+      <!-- ===== Registry ===== -->
+      <section id="registry">
+        <h2>Image registry</h2>
+        <p>An optional <a href="https://zotregistry.dev">Zot</a> registry for your images, with its own Let's Encrypt certificate. Install it from <a href="#server-setup">server setup</a>, or with Cloudflare already connected:</p>
+<pre data-lang="sh"><code>webhookr registry install --hostname registry.example.com
+docker login registry.example.com:5443 -u ci</code></pre>
+        <p>The install prints the push username and password once; <code>webhookr registry rotate</code> replaces the password.</p>
+        <ul>
+          <li>Open the registry's TCP port (5443, or <code>--port</code>) in your provider's firewall. It is not behind Cloudflare's proxy, which would limit the size of uploads.</li>
+          <li>Its DNS record follows the server's IP address. Pass <code>--static-ip</code> if yours never changes.</li>
+          <li>Certificates renew by themselves while <code>webhookr serve</code> runs. No port 80 is needed.</li>
+          <li><code>webhookr registry status --check</code> shows its state and tries the public address. <code>webhookr registry uninstall</code> removes it and keeps the images unless you add <code>--purge</code>.</li>
+        </ul>
+
+        <h3>Deploy when an image is pushed</h3>
+<pre data-lang="sh"><code>webhookr registry trigger add --id my-app team/app:main   # one tag
+webhookr registry trigger add --id my-app team/app        # any tag</code></pre>
+        <p>The project's <strong>Workflow</strong> page in the web UI has a ready-made GitHub Actions workflow that builds the image, pushes it and deploys. It lists the repository secrets to add. If you deploy this way, remove the project's GitHub push webhook, or every push deploys twice.</p>
+      </section>
+
       <!-- ===== Web UI ===== -->
       <section id="web-ui">
         <h2>Web admin UI</h2>
         <p>An optional browser dashboard that does everything the TUI does: add, edit and remove projects, reveal and rotate secrets, trigger deploys, watch run logs stream live, and configure listeners and domains, with web forms instead of a terminal wizard.</p>
         <div class="callout callout-danger" role="note">
           <span class="callout-icon"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg></span>
-          <div class="callout-body"><p><strong>It has no login.</strong> Anyone who can reach it can set a project's deploy command and run it as the daemon's user, and can replace the webhookr binary. Protect the admin UI behind a reverse proxy with authentication before exposing it, and set <code>User=</code> in the systemd unit so that user is not root.</p></div>
+          <div class="callout-body"><p><strong>Set a password before exposing it.</strong> Whoever can use this UI can set a project's deploy command and run it as the daemon's user, and can replace the webhookr binary. It has no login until you set a password. Keep <code>User=</code> in the systemd unit set to an account that is not root.</p></div>
         </div>
         <p>Off by default. Turn it on or change its port with:</p>
 <pre data-lang="sh"><code>webhookr web enable --port 9001          # or --addr 127.0.0.1:9001
 webhookr web port 9002                   # update port (or host:port)
+webhookr web password                    # set the login password
 sudo systemctl restart webhookr</code></pre>
+        <p>The password is 12 characters to 72 bytes, stored as a bcrypt hash. You can also set it during <a href="#server-setup">server setup</a> or under <strong>Settings → Login</strong>. Changing it, or restarting webhookr, signs everyone out; otherwise a sign-in lasts 7 days. If you forget it, run <code>webhookr web password</code> on the server. Webhook endpoints never need it.</p>
         <p>You can also toggle the Web UI and change its port/address under <strong>Settings → Listeners</strong> in the Web UI or from the <kbd>W</kbd> screen in the TUI.</p>
         <p>The UI runs inside the same <code>webhookr serve</code> process as the webhook listener. Its port serves <strong>both</strong> surfaces: the dashboard at <code>/</code>, and webhooks at <code>/webhook/&lt;id&gt;</code> (with <code>/hooks/&lt;id&gt;</code> kept as an alias), so one hostname is enough for everything.</p>
 
         <h3>Reaching it</h3>
-        <p>The default bind is <code>127.0.0.1:9001</code>, which keeps the admin UI off the LAN and the server's public IP while a reverse proxy (Nginx, Caddy, Traefik, etc.) on the same host forwards traffic to <code>http://127.0.0.1:9001</code>.</p>
+        <p>The default bind is <code>127.0.0.1:9001</code>, which keeps the admin UI off the LAN and the server's public IP. Reach it through:</p>
         <ul>
-          <li><strong>Separate hostnames</strong> (recommended): proxy your public webhook domain (e.g. <code>https://hooks.example.com</code>) to the webhook listener (<code>127.0.0.1:9000</code> or <code>:9000</code>), and proxy an admin hostname (e.g. <code>https://deploy.example.com</code>) with authentication to <code>127.0.0.1:9001</code>. Tell webhookr your webhook domain with <code>webhookr domain set hooks.example.com</code>.</li>
-          <li><strong>Single hostname</strong>: proxy <code>https://deploy.example.com</code> to <code>127.0.0.1:9001</code>, and exempt <code>/webhook/*</code> and <code>/hooks/*</code> from reverse-proxy interactive authentication so GitHub deliveries can reach them. Those paths stay protected by the per-project HMAC/token check.</li>
+          <li><strong>SSH tunnel</strong>: <code>ssh -L 9001:127.0.0.1:9001 user@server</code>, then open <code>http://127.0.0.1:9001</code>.</li>
+          <li><strong>Cloudflare Tunnel</strong>: choose a public address in <a href="#server-setup">server setup</a>, or <code>webhookr route add admin.example.com 9001</code>.</li>
+        </ul>
+        <p>Or behind your own reverse proxy (Nginx, Caddy, Traefik, etc.):</p>
+        <ul>
+          <li><strong>Separate hostnames</strong> (recommended): proxy your public webhook domain (e.g. <code>https://hooks.example.com</code>) to the webhook listener (<code>127.0.0.1:9000</code> or <code>:9000</code>), and proxy an admin hostname (e.g. <code>https://deploy.example.com</code>) to <code>127.0.0.1:9001</code>. Tell webhookr your webhook domain with <code>webhookr domain set hooks.example.com</code>.</li>
+          <li><strong>Single hostname</strong>: proxy <code>https://deploy.example.com</code> to <code>127.0.0.1:9001</code>. If the proxy asks for a login of its own, exempt <code>/webhook/*</code> and <code>/hooks/*</code> so GitHub deliveries can reach them. Those paths stay protected by the per-project HMAC/token check.</li>
         </ul>
         <p>For a quick look without persisting anything or exposing it at all:</p>
 <pre data-lang="sh"><code>webhookr serve --web --web-port 9001    # then browse http://127.0.0.1:9001</code></pre>
@@ -398,8 +507,11 @@ sudo systemctl restart webhookr</code></pre>
               <tr><td><code>/</code></td><td>Every project with its live status, a strip of recent runs (colour is the outcome, height the duration), and one-click deploy buttons.</td></tr>
               <tr><td><code>/projects/new</code>, <code>/projects/{id}/edit</code></td><td>The whole project form on one page, optional sections collapsed with their current setting shown, with a server-side directory picker for the checkout path and working directory.</td></tr>
               <tr><td><code>/projects/{id}</code></td><td>Deploy buttons and run history, with tabs for runs, branches, webhook URL and reveal-on-click secret, deploy secrets, backups, and configuration.</td></tr>
+              <tr><td><code>/projects/{id}/workflow</code></td><td>A ready-made GitHub Actions workflow and <code>curl</code> example for the project, and which pushed images deploy it.</td></tr>
+              <tr><td><code>/domains</code></td><td>Tunnel status, and the subdomains that lead to your apps.</td></tr>
+              <tr><td><code>/registry</code></td><td>Registry address, certificate expiry, and a new push password.</td></tr>
               <tr><td><code>/runs</code>, <code>/runs/{id}</code></td><td>Run history, filterable by project and status, and a log view that streams while a deploy is running, then stops polling by itself.</td></tr>
-              <tr><td><code>/settings</code></td><td>Tabs for listeners (webhook port, web UI port/address, public domain), GitHub keys, Infisical, Telegram, disk &amp; cache cleanup, and the running build with an update button.</td></tr>
+              <tr><td><code>/settings</code></td><td>Tabs for listeners (webhook port, web UI port/address, public domain), the login password, GitHub keys, Infisical, Telegram, disk &amp; cache cleanup, and the running build with an update button.</td></tr>
               <tr><td><code>/webhook/{id}</code></td><td>The webhook receiver, on this same port. Not behind CSRF checks. It authenticates with the project secret instead.</td></tr>
             </tbody>
           </table>
@@ -429,6 +541,7 @@ sudo systemctl restart webhookr</code></pre>
               <tr><td><kbd>e</kbd></td><td>Edit the project</td></tr>
               <tr><td><kbd>d</kbd></td><td>Remove the project</td></tr>
               <tr><td><kbd>a</kbd></td><td>Add a project (auto-detects remote, branch, and compose file)</td></tr>
+              <tr><td><kbd>t</kbd></td><td>Domains: subdomain routes, tunnel and registry status</td></tr>
               <tr><td><kbd>w</kbd></td><td>Server settings: web UI, ports, public domain</td></tr>
               <tr><td><kbd>g</kbd></td><td>Server settings, starting on the public domain</td></tr>
               <tr><td><kbd>c</kbd></td><td>Clear cache (Docker build cache, unused Docker resources, old run logs)</td></tr>
@@ -526,7 +639,7 @@ sudo systemctl restart webhookr</code></pre>
 webhookr domain                         # show current domain
 webhookr domain clear                   # revert to raw listen address</code></pre>
         <p>You can also edit the public domain from the TUI (<kbd>G</kbd> or <kbd>W</kbd>) or in the Web UI under <strong>Settings → Listeners → Public domain</strong>.</p>
-        <p>If you also expose the <a href="#web-ui">Web admin UI</a>, protect it behind reverse-proxy authentication.</p>
+        <p>If you also expose the <a href="#web-ui">Web admin UI</a>, set a password first. With a <a href="#server-setup">Cloudflare Tunnel</a> you need none of this; setup sets the domain itself.</p>
       </section>
 
       <!-- ===== Files ===== -->
@@ -534,6 +647,7 @@ webhookr domain clear                   # revert to raw listen address</code></p
         <h2>Files</h2>
         <ul>
           <li><strong>Config</strong>: <code>~/.config/webhookr/config.json</code> on Linux (override with <code>WEBHOOKR_CONFIG</code> or <code>WEBHOOKR_CONFIG_DIR</code>).</li>
+          <li><strong>Server credentials</strong> (Cloudflare and registry tokens): encrypted in <code>vault.json</code> next to the config, with the key in the state directory below.</li>
           <li><strong>Logs / run history</strong>: <code>~/.local/share/webhookr/</code> on Linux (override with <code>WEBHOOKR_STATE_DIR</code>). Per-run logs live under <code>~/.local/share/webhookr/logs/runs/&lt;run-id&gt;.log</code>, indexed by <code>~/.local/share/webhookr/runs.json</code>.</li>
           <li><strong>Database backups</strong>: <code>~/.local/share/webhookr/backups/&lt;project&gt;/</code> when backups are on, pruned past the project's <code>keep</code> count.</li>
         </ul>
